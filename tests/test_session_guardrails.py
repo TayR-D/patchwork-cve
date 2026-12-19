@@ -22,6 +22,15 @@ def shard(shard_id, stage, status="pending"):
 
 
 class SubmitGuardrailTests(unittest.TestCase):
+    def setUp(self):
+        self._inflight_patcher = mock.patch.object(
+            session,
+            "INFLIGHT_BY_STAGE",
+            {"pass_a": 4, "pass_b": 6, "pass_c": 4},
+        )
+        self._inflight_patcher.start()
+        self.addCleanup(self._inflight_patcher.stop)
+
     def state(self):
         return {
             "corpus": 10,
