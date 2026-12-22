@@ -11,17 +11,35 @@ R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "pipeline"))
 import ledger
 
-TARGET_THB   = 9400
-HARDSTOP_THB = 9900
-FLOOR_THB    = 8400      # below this we are wasting credit
-EXPIRY       = datetime.date(2026, 9, 17)
+TARGET_THB   = float(os.environ.get("PW_TARGET_THB", "9400"))
+HARDSTOP_THB = float(os.environ.get("PW_HARDSTOP_THB", "9900"))
+FLOOR_THB    = float(os.environ.get("PW_FLOOR_THB", "8400"))      # below this we are wasting credit
+EXPIRY       = (datetime.date.fromisoformat(os.environ["PW_EXPIRY"])
+                if os.environ.get("PW_EXPIRY") else None)
 
 # fallback per-row costs (THB) until measured from a real harvest
 PRIOR = {"pass_a": 0.395, "pass_b": 0.077, "pass_c": 0.52}
 
 def load_state():
     p = os.path.join(R, "state", "shards.json")
-    return json.load(open(p)) if os.path.exists(p) else {"shards": [], "measured": {}}
+    if os.path.exists(p):
+        with open(p, encoding="utf-8") as fh:
+            st = json.load(fh)
+    else:
+        st = {"shards": [], "measured": {}}
+    # Include standalone Pass C state when present so Pass C progress is reflected
+    # in governor projections without duplicating shards already tracked in shards.json.
+    pass_c_path = os.path.join(R, "state", "pass_c.json")
+    if os.path.exists(pass_c_path):
+        with open(pass_c_path, encoding="utf-8") as fh:
+            pc = json.load(fh)
+        existing_ids = {sh.get("id") for sh in st.get("shards", [])}
+        merged = list(st.get("shards", []))
+        for sh in pc.get("shards", []):
+            if sh.get("id") not in existing_ids:
+                merged.append(sh)
+        st = {**st, "shards": merged}
+    return st
 
 def measured_cost(state, stage):
     m = state.get("measured", {}).get(stage)
@@ -29,6 +47,9 @@ def measured_cost(state, stage):
 
 def project(state, corpus_rows, conflict_rate=None):
     spent = ledger.totals()["thb"]
+    recorded = ledger.recorded_rows()
+    by_attempt = recorded.get("by_attempt", {})
+    by_shard = recorded.get("by_shard", {})
     # measured adjudication rate from the pilot beats the 0.21 prior
     if conflict_rate is None:
         conflict_rate = state.get("adj_rate", 0.21)
@@ -37,20 +58,24 @@ def project(state, corpus_rows, conflict_rate=None):
     pilot = len(state.get("pilot_done", []))
     done["pass_a"] += pilot; done["pass_b"] += pilot
     for sh in state.get("shards", []):
+        stage = sh.get("stage")
         if sh.get("status") == "harvested":
-            done[sh["stage"]] = done.get(sh["stage"], 0) + sh.get("harvested", sh.get("rows", 0))
+            done[stage] = done.get(stage, 0) + sh.get("harvested", sh.get("rows", 0))
         elif sh.get("status") == "failed":
             # a shard that hit the 24h wall is not zero progress -- it was salvaged
-            done[sh["stage"]] = done.get(sh["stage"], 0) + sh.get("salvaged", 0)
+            done[stage] = done.get(stage, 0) + sh.get("salvaged", 0)
         elif sh.get("status") == "submitted" and sh.get("job"):
-            # in-flight: count live completionStats as "paid for" so remaining-work
-            # estimates don't double-count rows the job has already processed
-            try:
-                import batch
-                cs = batch.get_job(sh["job"]).get("completionStats", {})
-                done[sh["stage"]] = done.get(sh["stage"], 0) + int(cs.get("successfulCount", 0))
-            except Exception:
-                pass
+            # Unharvested jobs are absent from the spend ledger. Keep their rows in
+            # the future-cost estimate until harvest records the actual cost; live
+            # completionStats must not make reserved work disappear from projection.
+            # If a crash occurred after ledger.append() but before saving status='harvested',
+            # reconcile against recorded ledger entries so the shard is not double-counted.
+            attempt_id = sh.get("attempt_id")
+            if attempt_id and (stage, sh.get("id"), attempt_id) in by_attempt:
+                done[stage] = done.get(stage, 0) + by_attempt[(stage, sh.get("id"), attempt_id)]
+            elif not attempt_id and (stage, sh.get("id")) in by_shard:
+                done[stage] = done.get(stage, 0) + by_shard[(stage, sh.get("id"))]
+            continue
     rem_a = max(0, corpus_rows - done["pass_a"])
     rem_b = max(0, corpus_rows - done["pass_b"])
     rem_c = max(0, int(corpus_rows * conflict_rate) - done["pass_c"])
@@ -83,8 +108,9 @@ def main():
     state = load_state()
     p = project(state, corpus)
     action, notes = decide(p)
-    days = (EXPIRY - datetime.date.today()).days
-    print(f"=== PATCHWORK GOVERNOR  {datetime.date.today()}  ({days} days to expiry) ===")
+    days = (EXPIRY - datetime.date.today()).days if EXPIRY else None
+    expiry_note = f"  ({days} days to expiry)" if days is not None else ""
+    print(f"=== PATCHWORK GOVERNOR  {datetime.date.today()}{expiry_note} ===")
     print(f"corpus rows in scope : {corpus:,}")
     print(f"spent (self-accounted): THB {p['spent_thb']:,.2f}")
     print(f"remaining rows        : {p['remaining']}")
@@ -94,8 +120,11 @@ def main():
           f"(target {TARGET_THB}, hard stop {HARDSTOP_THB})")
     print(f"\nDECISION: {action}")
     for n in notes: print("  " + n)
-    json.dump({"date": str(datetime.date.today()), "days_left": days, "action": action,
-               **p}, open(os.path.join(R,"out","governor.json"),"w"), indent=1)
+    out_path = os.path.join(R, "out", "governor.json")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        json.dump({"date": str(datetime.date.today()), "days_left": days, "action": action,
+                   **p}, fh, indent=1)
 
 if __name__ == "__main__":
     main()

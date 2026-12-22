@@ -8,7 +8,7 @@ throughput is globally capped, so extra concurrency only spreads it thinner.
 import json, os, sys, collections, uuid
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "pipeline"))
-import batch, ledger, adjudicate, session
+import batch, ledger, adjudicate, session, governor
 
 SHARD_ROWS = int(os.environ.get("PW_C_SHARD_ROWS", "700"))
 INFLIGHT   = int(os.environ.get("PW_INFLIGHT_C", "4"))
@@ -87,15 +87,22 @@ def load_analyses():
         with open(CACHE, encoding="utf-8") as cache_file:
             d = json.load(cache_file)
         cached_pro, cached_flash = d.get("pro", {}), d.get("flash", {})
-        cache_records_match = all(
-            cached_pro.get(cve, {}).get("record_sha256") == item["pro_record_sha256"]
-            and cached_flash.get(cve, {}).get("record_sha256") == item["flash_record_sha256"]
-            and batch.analysis_record_sha256(cached_pro[cve])
-                == item["pro_record_sha256"]
-            and batch.analysis_record_sha256(cached_flash[cve])
-                == item["flash_record_sha256"]
-            for cve, item in selection.items()
-        ) and set(cached_pro) == set(selection) == set(cached_flash)
+        cache_records_match = (
+            isinstance(cached_pro, dict)
+            and isinstance(cached_flash, dict)
+            and set(cached_pro) == set(selection) == set(cached_flash)
+            and all(
+                isinstance(cached_pro.get(cve), dict)
+                and isinstance(cached_flash.get(cve), dict)
+                and cached_pro[cve].get("record_sha256") == item["pro_record_sha256"]
+                and cached_flash[cve].get("record_sha256") == item["flash_record_sha256"]
+                and batch.analysis_record_sha256(cached_pro[cve])
+                    == item["pro_record_sha256"]
+                and batch.analysis_record_sha256(cached_flash[cve])
+                    == item["flash_record_sha256"]
+                for cve, item in selection.items()
+            )
+        )
         if d.get("selection_sha256") == selection_sha256 and cache_records_match:
             return d["pro"], d["flash"]
     expected_patch_sha256 = {cve: item["patch_sha256"]
@@ -118,15 +125,73 @@ def load_analyses():
     print(f"  cached {len(pro)} pro / {len(fla)} flash analyses -> {CACHE}")
     return pro, fla
 
+def save_state(st, mirror_gcs=True):
+    os.makedirs(os.path.dirname(os.path.abspath(STATE)), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as state_file:
+        json.dump(st, state_file, indent=1)
+    os.replace(tmp, STATE)
+    if mirror_gcs:
+        batch.gs("cp", STATE, f"{batch.BUCKET}/state/pass_c.json")
+
+
+def _governor_state(pass_c_state):
+    """Merge shards.json (if present) with Pass C state for budget projection."""
+    shards_path = os.path.join(R, "state", "shards.json")
+    if os.path.exists(shards_path):
+        with open(shards_path, encoding="utf-8") as fh:
+            base = json.load(fh)
+    else:
+        base = {"shards": [], "measured": {}, "corpus": 0}
+    other = [sh for sh in base.get("shards", []) if sh.get("stage") != "pass_c"]
+    merged_shards = other + list(pass_c_state.get("shards", []))
+    corpus = base.get("corpus") or pass_c_state.get("total", 0)
+    conflict_rate = (
+        pass_c_state["total"] / corpus
+        if corpus and pass_c_state.get("total")
+        else None
+    )
+    return {**base, "shards": merged_shards}, corpus, conflict_rate
+
+
+def _enqueue_retry(st, parent, missing_cves):
+    if not missing_cves:
+        return None
+    existing_ids = {sh["id"] for sh in st.get("shards", [])}
+    parent_attempt = parent.get("attempt_id")
+    for sh in st.get("shards", []):
+        if (sh.get("retry_of") == parent["id"]
+                and sh.get("retry_of_attempt") == parent_attempt):
+            return None
+    base = parent["id"].split("_r")[0]
+    suffix = 1
+    while f"{base}_r{suffix}" in existing_ids:
+        suffix += 1
+    retry_sh = {
+        "id": f"{base}_r{suffix}",
+        "stage": "pass_c",
+        "cves": list(missing_cves),
+        "status": "pending",
+        "job": None,
+        "model": parent["model"],
+        "thinking": parent["thinking"],
+        "retry_of": parent["id"],
+        "retry_of_attempt": parent_attempt,
+    }
+    st["shards"].append(retry_sh)
+    return retry_sh
+
+
 def plan():
-    cves = json.load(open(f"{R}/out/adjudicate_cves.json"))
+    with open(f"{R}/out/adjudicate_cves.json", encoding="utf-8") as fh:
+        cves = json.load(fh)
     shards = []
     for i in range(0, len(cves), SHARD_ROWS):
         shards.append({"id": f"c{i//SHARD_ROWS+1:02d}", "stage": "pass_c",
                        "cves": cves[i:i+SHARD_ROWS], "status": "pending", "job": None,
                        "model": "gemini-2.5-pro", "thinking": 1024})
     st = {"total": len(cves), "shards": shards}
-    json.dump(st, open(STATE, "w"), indent=1)
+    save_state(st, mirror_gcs=False)
     print(f"pass C: {len(cves):,} candidates -> {len(shards)} shards of {SHARD_ROWS}")
     return st
 
@@ -205,44 +270,135 @@ def build_shard(sh, rows, pro, fla):
                    "rows": index_rows}, index_file)
     return len(kept)
 
-def run():
-    st = json.load(open(STATE)) if os.path.exists(STATE) else plan()
-    rows = {json.loads(l)["cve"]: json.loads(l) for l in open(f"{R}/out/candidates.jsonl")}
+def run(max_submit=None):
+    if max_submit is not None and (
+            isinstance(max_submit, bool) or not isinstance(max_submit, int)
+            or max_submit < 0):
+        raise ValueError("submission limit must be a non-negative integer")
+    if os.path.exists(STATE):
+        with open(STATE, encoding="utf-8") as state_file:
+            st = json.load(state_file)
+    else:
+        st = plan()
+    rows = {}
+    with open(f"{R}/out/candidates.jsonl", encoding="utf-8") as candidate_file:
+        for line in candidate_file:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            rows[row["cve"]] = row
     pro, fla = load_analyses()
+    harvest_changed = False
     # harvest finished
-    for sh in st["shards"]:
-        if sh["status"] != "submitted": continue
-        j = batch.get_job(sh["job"]); state = j.get("state")
+    for sh in list(st["shards"]):
+        if sh["status"] != "submitted" or not sh.get("job"): continue
+        try:
+            j = batch.get_job(sh["job"])
+        except Exception as e:
+            print(f"  {sh['id']}: poll failed {str(e)[:150]}")
+            continue
+        state = j.get("state")
         if state == "JOB_STATE_SUCCEEDED":
-            recs, errs, cost = batch.harvest(
-                sh["id"], sh["model"], sh.get("attempt_id")
-            )
+            attempt_id = sh.get("attempt_id")
+            if not attempt_id:
+                print(f"  {sh['id']}: harvest skipped (missing attempt_id)")
+                continue
+            try:
+                recs, errs, cost = batch.harvest(sh["id"], sh["model"], attempt_id)
+            except Exception as e:
+                print(f"  {sh['id']}: harvest failed {type(e).__name__}: {str(e)[:200]}")
+                continue
             ok = sum(1 for r in recs if r.get("analysis"))
             print(f"  {sh['id']}: SUCCEEDED {len(recs)} recs ({ok} parsed), THB {cost['thb']}")
             session.bq_load("pass_c", recs)
-            ledger.append("pass_c", sh["model"], sh["id"], "batch",
-                          cost["tokens_in"], cost["tokens_out"], rows=len(recs))
-            sh["status"] = "harvested"; sh["thb"] = cost["thb"]
+            session._record_ledger("pass_c", sh["model"], sh["id"], cost, len(recs), attempt_id)
+            sh["status"] = "harvested"; sh["harvested"] = len(recs); sh["thb"] = cost["thb"]
+            err_cves = sorted({e["cve"] for e in errs if e.get("cve")})
+            if err_cves:
+                sh["error_cves"] = err_cves
+                _enqueue_retry(st, sh, err_cves)
+            save_state(st)
+            harvest_changed = True
         elif state in ("JOB_STATE_FAILED","JOB_STATE_CANCELLED","JOB_STATE_EXPIRED"):
-            print(f"  {sh['id']}: {state}"); sh["status"] = "failed"
+            print(f"  {sh['id']}: {state}")
+            try:
+                attempt_id = sh.get("attempt_id")
+                recs, errs, cost = batch.harvest(
+                    sh["id"], sh["model"], attempt_id, allow_partial=True
+                )
+                if recs:
+                    session.bq_load("pass_c", recs)
+                    session._record_ledger("pass_c", sh["model"], sh["id"], cost, len(recs), attempt_id)
+                done_cves = {r["cve"] for r in recs if r.get("cve")}
+                missing = sorted(set(sh.get("cves", [])) - done_cves)
+                sh["salvaged"] = len(recs); sh["salvaged_thb"] = cost["thb"] if recs else 0
+                sh["missing_cves"] = missing
+                _enqueue_retry(st, sh, missing)
+            except Exception as e:
+                print(f"    salvage failed: {type(e).__name__} {str(e)[:150]}")
+                sh["salvaged"] = 0; sh["missing_cves"] = None
+            sh["status"] = "failed"; sh["job_state"] = state
+            save_state(st)
+            harvest_changed = True
         else:
             print(f"  {sh['id']}: {state}")
-    # submit up to INFLIGHT
+
+    blocked = False
+    pending = [s for s in st["shards"] if s["status"] == "pending"]
     infl = sum(1 for s in st["shards"] if s["status"] == "submitted")
-    for sh in [s for s in st["shards"] if s["status"] == "pending"][:max(0, INFLIGHT - infl)]:
-        n = build_shard(sh, rows, pro, fla)
-        if n == 0:
-            sh["status"] = "empty"; continue
-        j = batch.submit(sh["id"], sh["model"], sh["attempt_id"])
-        sh["status"] = "submitted"; sh["job"] = j["name"]; sh["built"] = n
-        print(f"  {sh['id']}: submitted {n} rows")
-    json.dump(st, open(STATE, "w"), indent=1)
-    ledger.sync()
+    slots_free = max(0, INFLIGHT - infl)
+    cap = slots_free if max_submit is None else min(slots_free, max_submit)
+    if pending and cap > 0:
+        gov_state, corpus, conflict_rate = _governor_state(st)
+        gov = governor.project(gov_state, corpus, conflict_rate=conflict_rate)
+        action, notes = governor.decide(gov)
+        if action not in ("PROCEED", "STRETCH"):
+            print(f"GOVERNOR {action}: Pass C submission blocked")
+            for note in notes:
+                print("  " + note)
+            blocked = True
+        else:
+            submitted = 0
+            for sh in pending:
+                if submitted == cap:
+                    break
+                n = build_shard(sh, rows, pro, fla)
+                if n == 0:
+                    sh["status"] = "empty"
+                    save_state(st)
+                    continue
+                j = batch.submit(sh["id"], sh["model"], sh["attempt_id"])
+                sh["status"] = "submitted"; sh["job"] = j["name"]; sh["built"] = n
+                save_state(st)
+                print(f"  {sh['id']}: submitted {n} rows")
+                submitted += 1
+    if harvest_changed:
+        ledger.sync()
     c = collections.Counter(s["status"] for s in st["shards"])
     print(f"  pass C status: {dict(c)}")
-    return st
+    return st, not blocked
+
+def main(argv=None):
+    argv = sys.argv if argv is None else argv
+    cmd = argv[1] if len(argv) > 1 else "run"
+    if cmd == "plan":
+        plan()
+        return 0
+    if cmd == "run":
+        limit = None
+        if len(argv) > 2:
+            try:
+                limit = int(argv[2])
+            except ValueError:
+                print("run: submission limit must be a non-negative integer", file=sys.stderr)
+                return 2
+            if limit < 0 or len(argv) > 3:
+                print("run: submission limit must be a non-negative integer", file=sys.stderr)
+                return 2
+        _, allowed = run(max_submit=limit)
+        return 0 if allowed else 3
+    print(__doc__)
+    return 2
 
 if __name__ == "__main__":
-    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
-    if cmd == "plan": plan()
-    else: run()
+    raise SystemExit(main())
