@@ -226,17 +226,29 @@ def process(row):
     t0 = time.time()
     token = os.environ.get("GITHUB_TOKEN")
     for position, c in enumerate(commits):
-        url = patch_url(c["owner"], c["repo"], c["sha"])
         descriptor = {
             "position": position,
-            "owner": c["owner"],
-            "repo": c["repo"],
-            "sha": c["sha"],
+            "owner": c.get("owner"),
+            "repo": c.get("repo"),
+            "sha": c.get("sha"),
             "ref_type": c.get("ref_type"),
-            "source_url": url,
+            "source_url": None,
             "representation": PATCH_REPRESENTATION,
             "max_bytes": MAX_RAW,
         }
+        try:
+            url = patch_url(c.get("owner"), c.get("repo"), c.get("sha"))
+        except ValueError:
+            err = "invalid_commit_url"
+            errs.append(err)
+            descriptor.update({
+                "included": False,
+                "fetch_status": "error",
+                "fetch_error": err,
+            })
+            descriptors.append(descriptor)
+            continue
+        descriptor["source_url"] = url
         body, err = fetch_one(url, token=token)
         if body == b"" and err is None:
             err = "empty_response"

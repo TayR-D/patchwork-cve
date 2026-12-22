@@ -512,7 +512,4 @@ if __name__ == "__main__":
     step = sys.argv[1] if len(sys.argv) > 1 else "all"
     if step in ("all","load"): load_candidates(); load_agreement()
     if step in ("all","build"): build_final()
-    if step in ("all","split"):
-        import make_split
-        make_split.main()
     if step in ("all","export"): export("dataset_final", "patchwork-cve")

@@ -1,3 +1,4 @@
+import concurrent.futures as cf
 import hashlib
 import importlib.util
 import json
@@ -16,6 +17,7 @@ import analyze
 import build_corpus
 import cwe_rel
 import export
+import fetch_patches
 
 
 def _load_fetch_full():
@@ -164,6 +166,40 @@ class PatchTrimmingPromptAndUrlSafetyTests(unittest.TestCase):
         body, status = fetch_full.reconstruct(bad_row)
         self.assertIsNone(body)
         self.assertEqual(status, "invalid_provenance")
+
+    def test_fetch_patches_records_invalid_commit_without_aborting_batch(self):
+        bad_row = {
+            "cve": "CVE-2099-5004",
+            "n_commits": 1,
+            "commits": [{"owner": "org", "repo": "r?x", "sha": "abcdef"}],
+        }
+        good_row = {
+            "cve": "CVE-2099-5005",
+            "n_commits": 1,
+            "commits": [{"owner": "org", "repo": "repo", "sha": "abcdef"}],
+        }
+        fetched_urls = []
+
+        def fake_fetch(url, timeout=45, tries=3, token=None):
+            fetched_urls.append(url)
+            return b"diff --git a/a b/a\n+ok\n", None
+
+        with tempfile.TemporaryDirectory() as patch_dir, \
+                mock.patch.object(fetch_patches, "PATCH_DIR", patch_dir), \
+                mock.patch.object(fetch_patches, "fetch_one", side_effect=fake_fetch), \
+                cf.ThreadPoolExecutor(max_workers=2) as executor:
+            results = list(executor.map(fetch_patches.process, [bad_row, good_row]))
+            good_patch = Path(patch_dir, "CVE-2099-5005.patch").read_bytes()
+            bad_exists = Path(patch_dir, "CVE-2099-5004.patch").exists()
+
+        self.assertEqual(fetched_urls, ["https://github.com/org/repo/commit/abcdef.patch"])
+        self.assertFalse(bad_exists)
+        self.assertEqual(good_patch, b"diff --git a/a b/a\n+ok\n")
+        self.assertEqual(results[0]["status"], "failed")
+        self.assertEqual(results[0]["errors"], ["invalid_commit_url"])
+        self.assertEqual(results[0]["patch_commits"][0]["fetch_error"], "invalid_commit_url")
+        self.assertFalse(results[0]["patch_commits"][0]["included"])
+        self.assertEqual(results[1]["status"], "ok")
 
     def test_corpus_cache_defaults_inside_repo_out_dir(self):
         with tempfile.TemporaryDirectory() as directory:
