@@ -337,8 +337,11 @@ def run(max_submit=None):
                 sh["missing_cves"] = missing
                 _enqueue_retry(st, sh, missing)
             except Exception as e:
-                print(f"    salvage failed: {type(e).__name__} {str(e)[:150]}")
-                sh["salvaged"] = 0; sh["missing_cves"] = None
+                # Paid output may still exist, so neither drop these rows nor pay to
+                # rerun them: leave the job submitted and salvage again next time.
+                print(f"    salvage failed, will try again next harvest: "
+                      f"{type(e).__name__} {str(e)[:150]}")
+                continue
             sh["status"] = "failed"; sh["job_state"] = state
             save_state(st)
             harvest_changed = True
