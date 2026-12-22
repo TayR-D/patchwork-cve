@@ -221,8 +221,11 @@ def cmd_harvest():
                 else:
                     print(f"    missing {len(missing)} rows")
             except Exception as e:
-                print(f"    salvage failed: {type(e).__name__} {str(e)[:150]}")
-                s["salvaged"] = 0; s["missing_cves"] = None
+                # Paid output may still exist, so neither drop these rows nor pay to
+                # rerun them: leave the job submitted and salvage again next time.
+                print(f"    salvage failed, will try again next harvest: "
+                      f"{type(e).__name__} {str(e)[:150]}")
+                continue
             s["status"] = "failed"; s["job_state"] = state
             save(st)
             changed = True

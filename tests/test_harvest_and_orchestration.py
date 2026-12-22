@@ -291,6 +291,47 @@ class RetryGapTests(unittest.TestCase):
         self.assertEqual([s["id"] for s in state["shards"]], ["c01", "c01_r1", "c01_r2"])
         self.assertEqual(state["shards"][-1]["retry_exhausted_cves"], ["CVE-2099-5001"])
 
+    def test_session_salvage_error_leaves_job_for_next_harvest(self):
+        state = {"corpus": 1, "shards": [self._shard("a01", "pass_a")]}
+        recs = [{"cve": "CVE-2099-5001", "analysis": {"analyzable": True}}]
+        with mock.patch.object(session, "load", return_value=state), \
+                mock.patch.object(session, "save"), \
+                mock.patch.object(session.ledger, "sync"), \
+                mock.patch.object(session.ledger, "append") as append, \
+                mock.patch.object(session, "bq_load"), \
+                mock.patch.object(session, "rows_for", return_value=[{"cve": "CVE-2099-5001"}]), \
+                mock.patch.object(session.batch, "get_job", return_value={"state": "JOB_STATE_FAILED"}), \
+                mock.patch.object(session.batch, "harvest", side_effect=[
+                    RuntimeError("503 unavailable"), (recs, [], self.COST)]), \
+                mock.patch("builtins.print"):
+            session.cmd_harvest()
+            self.assertEqual([s["status"] for s in state["shards"]], ["submitted"])
+            append.assert_not_called()
+            session.cmd_harvest()
+        self.assertEqual([s["status"] for s in state["shards"]], ["failed"])
+        self.assertEqual(state["shards"][0]["salvaged"], 1)
+        append.assert_called_once()
+
+    def test_pass_c_salvage_error_leaves_job_for_next_harvest(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "out").mkdir()
+            (Path(directory) / "out" / "candidates.jsonl").write_text("", encoding="utf-8")
+            state_path = Path(directory) / "pass_c.json"
+            state_path.write_text(json.dumps({"total": 1, "shards": [
+                self._shard("c01", "pass_c", cves=["CVE-2099-5001"])]}), encoding="utf-8")
+            with mock.patch.object(pass_c, "R", directory), \
+                    mock.patch.object(pass_c, "STATE", str(state_path)), \
+                    mock.patch.object(pass_c, "load_analyses", return_value=({}, {})), \
+                    mock.patch.object(pass_c.ledger, "sync"), \
+                    mock.patch.object(pass_c.batch, "gs"), \
+                    mock.patch.object(pass_c.batch, "submit") as submit, \
+                    mock.patch.object(pass_c.batch, "get_job", return_value={"state": "JOB_STATE_FAILED"}), \
+                    mock.patch.object(pass_c.batch, "harvest", side_effect=RuntimeError("503")), \
+                    mock.patch("builtins.print"):
+                state, _ = pass_c.run()
+        self.assertEqual([s["status"] for s in state["shards"]], ["submitted"])
+        submit.assert_not_called()
+
     def test_status_reports_exhausted_rows(self):
         state = {"corpus": 1, "shards": [
             self._shard("a01_r2", "pass_a", retry_exhausted_cves=["CVE-2099-5001"])]}
