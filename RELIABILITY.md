@@ -41,7 +41,7 @@ line-by-line against their actual diffs:
 | Pro refused (`analyzable=false`) | 693 | 4.2% | expected — honest refusals are kept, not dropped |
 | **Pro refused with non-empty `cwe_final`** | **693** | **4.2%** | **schema defect (692 `CWE-\d+` incl. 30 `CWE-0`, plus 1 `CWE-no-vulnerability`)** |
 | Flash refused while Pro accepted | 88 | 0.5% | 781 total rows (4.7%) have at least one model refusal |
-| adjudicated rows with contradictory `adj_chose` vs CWE | 73 | 2.1% of adj | slot binding absent in v1.0 export; 236 adj rows also had a refusal input |
+| adjudicated rows with contradictory `adj_chose` vs CWE | 73 (72 norm.) | 2.1% of adj | raw string compare (`72` after `CWE-089`→`CWE-89`); 236 adj rows also had a refusal input |
 | `cwe_final` absent from MITRE CWE 4.20 View 1000 | 45 | 0.3% | 30 `CWE-0`, 1 `CWE-no-vulnerability`, plus CWE Categories (e.g. `CWE-840`) |
 | empty detection heuristic | 248 | 1.5% | disclosed limitation |
 | no Pass B cross-check | 22 | 0.13% | labelled `single_model_unverified` |

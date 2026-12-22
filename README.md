@@ -78,10 +78,12 @@ The v1.0 artifact predates this pipeline fix: its schema forced a CWE on refusal
 30 `CWE-0`, plus `CVE-2013-1756` carrying `CWE-no-vulnerability`). An additional 88 rows have
 `analyzable=true` (Pro) while Flash refused (`analyzable_flash=false`), for 781 rows with at least
 one model refusal. In addition, 73 of 3,450 v1.0 adjudicated rows have contradictory `adj_chose` vs
-`cwe_adjudicated` values and 45 rows have a `cwe_final` outside MITRE CWE 4.20 View 1000. For strict
-v1.0 filtering, filter on both `analyzable` and Flash's `analyzable` field inside `analysis_flash`,
-check `cwe_final` against `schema/cwe_graph.json`, and restrict to single-commit rows `< 512 KB` if
-byte-exact reconstruction from v1.0 is required (12,768 rows / 76.9%).
+`cwe_adjudicated` values on raw strings (72 after normalizing `CWE-089` → `CWE-89` on
+`CVE-2026-78691`), and 45 rows have a `cwe_final` outside MITRE CWE 4.20 View 1000. For strict v1.0
+filtering, requiring Pro `analyzable=true`, Flash `analyzable=true` inside `analysis_flash`
+(excluding the 22 rows missing Flash), `cwe_final` in `schema/cwe_graph.json`, `n_commits == 1`,
+and `patch_bytes < 512,000` (`fetch_patches.MAX_RAW`) leaves **12,775 rows (77.0%)** — or
+**12,752 rows (76.8%)** when also excluding contradictory adjudications.
 
 ## How the labels were made
 

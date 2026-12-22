@@ -95,7 +95,8 @@ of position bias or label accuracy.
 
 `both_defensible` was set on 77.9% of adjudications. This describes the adjudicator's output; it is
 not an independent accuracy estimate. Note also that 73 of 3,450 v1.0 adjudicated rows have
-contradictory `adj_chose` vs `cwe_adjudicated` values (see `RELIABILITY.md`).
+contradictory `adj_chose` vs `cwe_adjudicated` values on raw strings (72 after normalizing
+`CWE-089` → `CWE-89`; see `RELIABILITY.md`).
 
 ## Known limitations
 
