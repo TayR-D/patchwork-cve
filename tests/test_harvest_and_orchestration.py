@@ -116,6 +116,11 @@ class HarvestCompletenessTests(unittest.TestCase):
 
 
 class SessionHarvestAndRetryTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.object(session, "MAX_RETRIES", 2)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_failed_job_salvages_and_materializes_retry_shard(self):
         attempt = "4" * 32
         state = {
@@ -194,6 +199,106 @@ class SessionHarvestAndRetryTests(unittest.TestCase):
                     mock.patch.object(session.subprocess, "run", return_value=failed), \
                     self.assertRaisesRegex(RuntimeError, "upload error"):
                 session.save({"corpus": 0, "shards": []})
+
+
+class RetryGapTests(unittest.TestCase):
+    NO_MATCH = RuntimeError(
+        "gcloud storage ls failed: ERROR: (gcloud.storage.ls) "
+        "One or more URLs matched no objects.")
+    COST = {"tokens_in": 0, "tokens_out": 0, "usd": 0.0, "thb": 0.0}
+
+    def _write_index(self, directory, shard, attempt):
+        index_dir = Path(directory) / "out" / "batch_in"
+        index_dir.mkdir(parents=True)
+        (index_dir / f"{shard}.{attempt}.index.json").write_text(json.dumps({
+            "shard": shard, "model": "gemini-2.5-pro", "attempt_id": attempt,
+            "rows": [{"cve": "CVE-2099-5001"}],
+        }), encoding="utf-8")
+
+    def _shard(self, shard_id, stage, **extra):
+        return {"id": shard_id, "stage": stage, "status": "submitted", "job": "jobs/x",
+                "model": "gemini-2.5-pro", "thinking": 1024, "attempt_id": "6" * 32,
+                **extra}
+
+    def test_salvage_treats_absent_output_as_zero_rows(self):
+        attempt = "6" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_index(directory, "a01", attempt)
+            with mock.patch.object(batch, "R", directory), \
+                    mock.patch.object(batch, "gs", side_effect=self.NO_MATCH):
+                recs, errs, cost = batch.harvest(
+                    "a01", "gemini-2.5-pro", attempt, allow_partial=True)
+                self.assertEqual((recs, errs, cost["thb"]), ([], [], 0))
+                # A job reported as succeeded must still have output.
+                with self.assertRaisesRegex(RuntimeError, "matched no objects"):
+                    batch.harvest("a01", "gemini-2.5-pro", attempt)
+
+    def test_salvage_does_not_hide_other_listing_errors(self):
+        attempt = "6" * 32
+        with tempfile.TemporaryDirectory() as directory:
+            self._write_index(directory, "a01", attempt)
+            with mock.patch.object(batch, "R", directory), \
+                    mock.patch.object(batch, "gs", side_effect=RuntimeError("403 denied")), \
+                    self.assertRaisesRegex(RuntimeError, "403 denied"):
+                batch.harvest("a01", "gemini-2.5-pro", attempt, allow_partial=True)
+
+    def _drive_session(self, state, job_state, harvested, cycles):
+        with mock.patch.object(session, "load", return_value=state), \
+                mock.patch.object(session, "save"), \
+                mock.patch.object(session.ledger, "sync"), \
+                mock.patch.object(session.ledger, "append"), \
+                mock.patch.object(session, "bq_load"), \
+                mock.patch.object(session, "rows_for", return_value=[{"cve": "CVE-2099-5001"}]), \
+                mock.patch.object(session.batch, "get_job", return_value={"state": job_state}), \
+                mock.patch.object(session.batch, "harvest", return_value=harvested), \
+                mock.patch("builtins.print"):
+            for cycle in range(cycles):
+                session.cmd_harvest()
+                for shard in state["shards"]:
+                    if shard["status"] == "pending":
+                        shard.update(status="submitted", job="jobs/x",
+                                     attempt_id=f"{cycle:032x}")
+
+    def test_session_retries_stop_at_the_limit(self):
+        cases = {
+            "row error": ("JOB_STATE_SUCCEEDED",
+                          ([], [{"cve": "CVE-2099-5001"}], self.COST)),
+            "no output": ("JOB_STATE_FAILED", ([], [], self.COST)),
+        }
+        for name, (job_state, harvested) in cases.items():
+            with self.subTest(name), mock.patch.object(session, "MAX_RETRIES", 2):
+                state = {"corpus": 1, "shards": [self._shard("b01", "pass_b")]}
+                self._drive_session(state, job_state, harvested, cycles=6)
+                self.assertEqual([s["id"] for s in state["shards"]],
+                                 ["b01", "b01_r1", "b01_r2"])
+                self.assertEqual(state["shards"][-1]["retry_exhausted_cves"],
+                                 ["CVE-2099-5001"])
+                self.assertNotIn("retry_exhausted_cves", state["shards"][0])
+
+    def test_retry_limit_zero_disables_retries(self):
+        with mock.patch.object(session, "MAX_RETRIES", 0):
+            state = {"corpus": 1, "shards": [self._shard("a01", "pass_a")]}
+            self._drive_session(state, "JOB_STATE_FAILED", ([], [], self.COST), cycles=2)
+        self.assertEqual(len(state["shards"]), 1)
+        self.assertEqual(state["shards"][0]["retry_exhausted_cves"], ["CVE-2099-5001"])
+
+    def test_pass_c_retries_stop_at_the_limit(self):
+        state = {"total": 1, "shards": [
+            self._shard("c01", "pass_c", cves=["CVE-2099-5001"])]}
+        with mock.patch.object(session, "MAX_RETRIES", 2), mock.patch("builtins.print"):
+            for _ in range(5):
+                pass_c._enqueue_retry(state, state["shards"][-1], ["CVE-2099-5001"])
+        self.assertEqual([s["id"] for s in state["shards"]], ["c01", "c01_r1", "c01_r2"])
+        self.assertEqual(state["shards"][-1]["retry_exhausted_cves"], ["CVE-2099-5001"])
+
+    def test_status_reports_exhausted_rows(self):
+        state = {"corpus": 1, "shards": [
+            self._shard("a01_r2", "pass_a", retry_exhausted_cves=["CVE-2099-5001"])]}
+        with mock.patch.object(session, "load", return_value=state), \
+                mock.patch("builtins.print") as out:
+            session.cmd_status()
+        self.assertIn("retry limit reached for 1 rows: a01_r2",
+                      "\n".join(str(c.args[0]) for c in out.call_args_list if c.args))
 
 
 class PassBAndPassCOrchestrationTests(unittest.TestCase):
