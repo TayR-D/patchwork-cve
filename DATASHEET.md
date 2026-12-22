@@ -10,7 +10,11 @@ layer to a corpus of already-public, already-patched CVEs.
 
 ## Composition
 
-- **16,611 CVEs**, each with a GitHub fix commit and its diff
+> **Snapshot note:** The candidate/pass counts below were generated from the pre-export BigQuery
+> candidate table (`16,611` rows). The immutable `v1.0` release artifact contains **`16,597` rows**
+> (`15,107` train / `1,490` eval) with `3,450` adjudicated rows.
+
+- **16,611 candidate CVEs** in BigQuery (**16,597** exported in `v1.0`), each with a GitHub fix commit and its diff
 - Pass A (Gemini 2.5 Pro) analyses: 16,607 rows, 10 unparseable
 - Pass B (Gemini 2.5 Flash) cross-check: 16,610 rows, 22 unparseable
 
@@ -72,23 +76,27 @@ such rather than silently resolved; the adjudicated label is recorded alongside 
 
 ### Does the cross-check earn its cost?
 
-3,450 disagreements were adjudicated blind. Decoding which model each anonymous slot held:
+3,450 disagreements were adjudicated blind in `v1.0` (the table below reflects the final v1.0
+release counts; the pre-export snapshot had 2,196 Pro / 834 Flash / 416 neither = 3,446):
 
 | outcome | rows | share |
 |---|---:|---:|
-| Pro's label preferred | 2,196 | 63.7% |
+| Pro's label preferred | 2,200 | 63.8% |
 | Flash's label preferred | 834 | 24.2% |
 | neither -- adjudicator supplied a third CWE | 416 | 12.1% |
 
-A single-model (Pro-only) corpus would therefore carry the wrong primary CWE on roughly
-**36% of these rows** -- 834 where Flash was right and 416 where both were wrong. That is the
-concrete value of the second pass, measured rather than assumed.
+Using Pro alone would therefore produce a different primary CWE from the adjudicator on roughly
+**36% of these rows** (834 where Flash was preferred and 416 where neither was chosen). That
+measures model disagreement rather than an independently audited error rate.
 
-Position bias check: analysis_1 chosen 44.8% vs analysis_2 43.2%. Slot order was randomised per CVE and model identity hidden, so
-this near-even split indicates the adjudicator judged on evidence rather than position.
+Position diagnostic: `analysis_1` chosen 44.8% (1,544) vs `analysis_2` 43.2% (1,490). Slot order
+was randomised per CVE and model identity hidden; this comparison alone does not establish absence
+of position bias or label accuracy.
 
-`both_defensible` was set on 77.9% of adjudications, consistent with
-the hierarchy finding: most apparent disagreement is a difference of abstraction level.
+`both_defensible` was set on 77.9% of adjudications. This describes the adjudicator's output; it is
+not an independent accuracy estimate. Note also that 73 of 3,450 v1.0 adjudicated rows have
+contradictory `adj_chose` vs `cwe_adjudicated` values on raw strings (72 after normalizing
+`CWE-089` → `CWE-89`; see `RELIABILITY.md`).
 
 ## Known limitations
 

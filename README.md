@@ -73,9 +73,17 @@ For backward compatibility, top-level `analyzable` remains an alias for Pro's ex
 decision (missing or malformed decisions become false). Prefer `crosscheck_usable` when consuming
 cross-checked labels.
 
-The v1.0 artifact predates this pipeline fix: its schema forced a CWE on refusals, including 692 rows
-(4.2%) carrying a label the model itself disclaimed. Filter those files on `analyzable` before using
-`cwe_final`.
+The v1.0 artifact predates this pipeline fix: its schema forced a CWE on refusals, so all 693 rows
+(4.2%) with `analyzable=false` carry a non-empty `cwe_final` (692 numeric `CWE-*` values including
+30 `CWE-0`, plus `CVE-2013-1756` carrying `CWE-no-vulnerability`). An additional 88 rows have
+`analyzable=true` (Pro) while Flash refused (`analyzable_flash=false`), for 781 rows with at least
+one model refusal. In addition, 73 of 3,450 v1.0 adjudicated rows have contradictory `adj_chose` vs
+`cwe_adjudicated` values on raw strings (72 after normalizing `CWE-089` → `CWE-89` on
+`CVE-2026-78691`), and 45 rows have a `cwe_final` outside MITRE CWE 4.20 View 1000. For strict v1.0
+filtering, requiring Pro `analyzable=true`, Flash `analyzable=true` inside `analysis_flash`
+(excluding the 22 rows missing Flash), `cwe_final` in `schema/cwe_graph.json`, `n_commits == 1`,
+and `patch_bytes < 512,000` (`fetch_patches.MAX_RAW`) leaves **12,775 rows (77.0%)** — or
+**12,752 rows (76.8%)** when also excluding contradictory adjudications.
 
 ## How the labels were made
 
@@ -194,8 +202,12 @@ Fields inside `analysis_pro` / `analysis_flash`: `analyzable`, `cwe_primary`, `c
 ## Benchmark split
 
 `split` is `train` (15,107) or `eval` (1,490). 662 patch hashes are shared by more than one CVE — one
-commit often fixes several advisories — so the split is **group-aware**: every CVE sharing a patch
-hash lands on the same side. Verified: **0 patch hashes span both splits.**
+commit often fixes several advisories — so the v1.0 split is **group-aware over `patch_sha256`**:
+every CVE sharing an exact aggregate patch hash lands on the same side (**0 exact patch hashes span
+both splits**). Note that v1.0 grouping did not unify partial multi-commit overlaps (`[A]` vs
+`[A, B]`), leaving 17 shared first-fix commits across splits (63 total rows, 19 in `eval`), and
+79.2% repository / 74.2% package overlap between `eval` and `train`. See `RELIABILITY.md` for
+details.
 
 ## Licensing and code
 
@@ -273,10 +285,11 @@ v1.0 cloud rows. New jobs use unique attempt paths and verify provenance embedde
 request, so retry output cannot be confused with another shard attempt.
 
 This repository is not yet a bit-for-bit recipe for the v1.0 release. The OSV input is a live feed,
-and the exact source snapshot, Pass B shard plan/cloud state, model outputs, and original audit sample
-were not published. In particular, `make_shards.py` creates only the Pass A plan; do not claim a fresh
-end-to-end reproduction until the Pass B orchestration and immutable inputs are versioned. The audit
-helper in `pipeline/make_audit_sample.py` creates a new deterministic future sample, not the missing
-v1.0 sample.
+and the exact source snapshot, cloud run state, and raw model outputs were not published. The exact
+100-row v1.0 audit sample is published at [`audit/v1.0_audit_sample.json`](audit/v1.0_audit_sample.json)
+(see [`audit/README.md`](audit/README.md)), though its original BigQuery draw order was unpinned and
+5 rows reflect pre-adjudication state relative to the immutable v1.0 release. The audit helper in
+`pipeline/make_audit_sample.py` creates a new deterministic future sample rather than regenerating
+the v1.0 draw.
 
 Total compute: **THB 8,870** (~USD 257) across 165M input and 52M output tokens.
