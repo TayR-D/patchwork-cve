@@ -15,7 +15,8 @@ def era(cve):
     return "old" if y < 2018 else ("mid" if y < 2023 else "new")
 
 def main():
-    rows = [json.loads(l) for l in open(os.path.join(R,"out","candidates.jsonl"))]
+    with open(os.path.join(R, "out", "candidates.jsonl"), encoding="utf-8") as fh:
+        rows = [json.loads(l) for l in fh if l.strip()]
     have = {f[:-6] for f in os.listdir(os.path.join(R,"out","patches")) if f.endswith(".patch")}
     pool = [r for r in rows if r["cve"] in have]
     print(f"pool with patches: {len(pool):,}")
@@ -40,7 +41,8 @@ def main():
     print("  eras      :", dict(er))
     print("  multi-commit:", sum(1 for r in picked if r["n_commits"]>1))
     print("  with adv CWE:", sum(1 for r in picked if r.get("cwe_ids")))
-    json.dump([r["cve"] for r in picked], open(os.path.join(R,"out","pilot200_cves.json"),"w"))
+    with open(os.path.join(R, "out", "pilot200_cves.json"), "w", encoding="utf-8") as fh:
+        json.dump([r["cve"] for r in picked], fh)
     return picked
 
 if __name__ == "__main__":

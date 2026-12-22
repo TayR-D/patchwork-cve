@@ -9,6 +9,9 @@ read 79% compatible with only 12.5% true conflict.
 import functools
 import json
 import os
+import re
+
+CWE_NUM_RE = re.compile(r"(?:CWE-)?0*([1-9][0-9]*)\Z")
 
 R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 GRAPH_PATH = os.path.join(R, "schema", "cwe_graph.json")
@@ -36,10 +39,11 @@ def ancestors(cwe):
 
 def norm(c):
     if not c: return None
-    c = str(c).strip().upper().replace(" ", "")
-    if c.isdigit(): c = "CWE-" + c
-    if not c.startswith("CWE-"): return None
-    return c
+    cleaned = str(c).strip().upper().replace(" ", "")
+    match = CWE_NUM_RE.fullmatch(cleaned)
+    if not match:
+        return None
+    return f"CWE-{match.group(1)}"
 
 def relation(a, b):
     """Relation of `a` (primary) to `b` (reference)."""
