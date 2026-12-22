@@ -1,10 +1,12 @@
 # Patchwork — reliability audit
 
 100 rows were drawn stratified across every `label_source` and spread over ecosystems, plus
-automated checks run over all 16,597 rows. The exact `out/audit_sample.json` used for the v1.0
-report was not included in the repository or release, so the sample-level figures and manual
-selections below cannot be independently reproduced. They should be treated as a disclosed spot
-check, not a reproducible accuracy estimate.
+automated checks run over all 16,597 rows. The exact 100-row sample behind the v1.0 figures is now
+published at [`audit/v1.0_audit_sample.json`](audit/v1.0_audit_sample.json) (see
+[`audit/README.md`](audit/README.md)). Its draw is still not reproducible because selection depended
+on unpinned BigQuery row ordering, and 5 of the 100 rows reflect pre-adjudication state relative to
+the final v1.0 release. Treat the manual checks below as a disclosed spot check, not a precision
+estimate.
 
 For future audits, `pipeline/make_audit_sample.py` defines a deterministic method and records the
 source file hash, seed, and selected records:
@@ -36,8 +38,11 @@ line-by-line against their actual diffs:
 
 | check | count | rate | disposition |
 |---|---:|---:|---|
-| refused (`analyzable=false`) | 693 | 4.2% | expected — honest refusals are kept, not dropped |
-| **refused but still carrying a CWE** | **692** | **4.2%** | **schema defect, see below** |
+| Pro refused (`analyzable=false`) | 693 | 4.2% | expected — honest refusals are kept, not dropped |
+| **Pro refused with non-empty `cwe_final`** | **693** | **4.2%** | **schema defect (692 `CWE-\d+` incl. 30 `CWE-0`, plus 1 `CWE-no-vulnerability`)** |
+| Flash refused while Pro accepted | 88 | 0.5% | 781 total rows (4.7%) have at least one model refusal |
+| adjudicated rows with contradictory `adj_chose` vs CWE | 73 | 2.1% of adj | slot binding absent in v1.0 export; 236 adj rows also had a refusal input |
+| `cwe_final` absent from MITRE CWE 4.20 View 1000 | 45 | 0.3% | 30 `CWE-0`, 1 `CWE-no-vulnerability`, plus CWE Categories (e.g. `CWE-840`) |
 | empty detection heuristic | 248 | 1.5% | disclosed limitation |
 | no Pass B cross-check | 22 | 0.13% | labelled `single_model_unverified` |
 | rows with no final label | 0 | 0% | resolved |
@@ -46,7 +51,9 @@ line-by-line against their actual diffs:
 
 `cwe_primary` was a **required** field in the analysis schema. When the model set
 `analyzable=false` — declining to analyse a diff it could not interpret — the schema still forced it
-to emit a CWE. So 692 rows carry a label the model itself disclaimed.
+to emit a CWE. All 693 Pro-refused rows carry a non-empty `cwe_final` (692 numeric `CWE-*` IDs plus
+`CVE-2013-1756` carrying `CWE-no-vulnerability`), and 88 additional rows carry a Flash refusal while
+top-level `analyzable` (Pro) is `true`.
 
 `analyzable` is surfaced as a top-level column for exactly this reason.
 **Filter `WHERE analyzable` before trusting `cwe_final`.** The labels are retained rather than nulled
@@ -63,8 +70,18 @@ Divergence from the advisory is **not** an error rate. Advisory CWEs are frequen
 reporter-assigned, and the manual review above found at least one case (CVE-2022-24278) where the
 model's label is better than the advisory's. This is reported as disagreement, not accuracy.
 
+Conversely, because advisory CWEs and summaries are included in the analysis prompts, Pro–Flash
+agreement may be partially anchored on the advisory: among `analyzable=true` rows in v1.0, exact
+Pro–Flash match is 70.3% (80.0% compatible) when `advisory_cwe` is present (n=14,866) vs 55.8%
+(70.2% compatible) when absent (n=1,038). This observational gap motivates a blind-from-advisory
+ablation before treating inter-model agreement as independent accuracy.
+
 ## Leakage control
 
 662 patch hashes are shared by more than one CVE (one commit often fixes several advisories). Those
-rows are real and are kept, but the train/eval split is **group-aware**: every CVE sharing a patch
-hash lands on the same side. Verified: **0 patch hashes span both splits.**
+rows are real and are kept, and the v1.0 train/eval split is **group-aware over `patch_sha256`**:
+**0 exact patch hashes span both splits.** However, aggregate patch hashes differ when one row has
+commits `[A]` and another has `[A, B]`, leaving **17 shared first-fix commits** across splits (63
+total rows, 19 in `eval`), along with **79.2% repository overlap** (1,180/1,490) and **74.2%
+package overlap** (1,105/1,490) in `eval`. Downstream benchmarks measuring zero-shot project
+generalization should regroup by commit lineage and repository/package.
