@@ -18,10 +18,17 @@ It produces three deterministic split columns:
   - ``split_temporal``: component-aligned temporal holdout (``eval`` when the
     component's latest year is >= ``PW_TEMPORAL_EVAL_YEAR``, default 2026)
 
+``split`` is stable across releases: a component containing any row from the
+pinned previous release (``PW_SPLIT_PINS``, default ``splits/v1.0.csv``) keeps
+that row's side. If its pinned rows disagree, the component goes to ``train``,
+so a row released in ``train`` never enters ``eval``. Only components with no
+pinned row are hashed. See ``splits/README.md`` for the release procedure.
+
 Re-running on an already-split table is idempotent, and any detected leakage
 raises RuntimeError (non-zero exit).
 """
 import collections
+import csv
 import hashlib
 import json
 import os
@@ -37,6 +44,9 @@ P = batch.PROJECT
 PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
 EVAL_PCT = int(os.environ.get("PW_EVAL_PCT", "9"))
 TEMPORAL_EVAL_YEAR = int(os.environ.get("PW_TEMPORAL_EVAL_YEAR", "2026"))
+PINS_PATH = os.environ.get("PW_SPLIT_PINS", os.path.join(R, "splits", "v1.0.csv"))
+PIN_FIELDS = ["cve", "split"]
+CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}\Z")
 SPLIT_COLUMNS = (
     "dup_group_size",
     "lineage_group_size",
@@ -170,8 +180,50 @@ def _components(rows, key_fn):
     return {root: sorted(members) for root, members in groups.items()}, uf
 
 
-def assign_splits(rows, eval_pct=EVAL_PCT, temporal_eval_year=TEMPORAL_EVAL_YEAR):
-    """Deterministically assign lineage-, project-, and time-disjoint splits."""
+def load_pins(path=PINS_PATH):
+    """Load released ``{cve: split}`` assignments, rejecting missing or bad input."""
+    pins = {}
+    with open(path, encoding="utf-8", newline="") as fh:
+        reader = csv.DictReader(fh)
+        if reader.fieldnames != PIN_FIELDS:
+            raise ValueError(f"split pins must have columns {PIN_FIELDS}: {path}")
+        for row in reader:
+            cve, side = row["cve"], row["split"]
+            if (CVE_RE.fullmatch(cve or "") is None or side not in ("train", "eval")
+                    or cve in pins):
+                raise ValueError(f"invalid or duplicate split pin: {cve!r}={side!r}")
+            pins[cve] = side
+    if not pins:
+        raise ValueError(f"split pins file is empty: {path}")
+    return pins
+
+
+def write_pins(path, pins, assignments):
+    """Write pins for the next release, retaining rows absent from this build."""
+    merged = {**pins, **{a["cve"]: a["split"] for a in assignments}}
+    with open(path, "w", encoding="utf-8", newline="") as fh:
+        writer = csv.writer(fh, lineterminator="\n")
+        writer.writerow(PIN_FIELDS)
+        writer.writerows(sorted(merged.items()))
+
+
+def _pinned_side(member_rows, pins):
+    """Return a component's released side, or None if none of it was released."""
+    cves = {cve for row in member_rows
+            for cve in (row["cve"], *(row.get("all_cves") or []))}
+    sides = {pins[cve] for cve in cves if cve in pins}
+    if not sides:
+        return None
+    return "eval" if sides == {"eval"} else "train"
+
+
+def assign_splits(rows, eval_pct=EVAL_PCT, temporal_eval_year=TEMPORAL_EVAL_YEAR,
+                  pins=None):
+    """Deterministically assign lineage-, project-, and time-disjoint splits.
+
+    ``pins`` maps previously released CVEs to their side and applies to ``split``.
+    """
+    pins = pins or {}
     if not 0 <= eval_pct <= 100:
         raise ValueError(f"eval_pct must be within [0, 100], got {eval_pct}")
     by_cve = {}
@@ -193,7 +245,10 @@ def assign_splits(rows, eval_pct=EVAL_PCT, temporal_eval_year=TEMPORAL_EVAL_YEAR
     temporal_split = {}
     for root, members in lineage_groups.items():
         comp_id = "|".join(members)
-        lineage_split[root] = _bucket(comp_id, eval_pct, "lineage-v1")
+        lineage_split[root] = (
+            _pinned_side([by_cve[c] for c in members], pins)
+            or _bucket(comp_id, eval_pct, "lineage-v1")
+        )
         max_year = max(_row_year(by_cve[c]) for c in members)
         temporal_split[root] = "eval" if max_year >= temporal_eval_year else "train"
 
@@ -308,6 +363,7 @@ def _load_candidate_aliases():
 
 
 def main():
+    pins = load_pins()
     schema_rows = json.loads(bq(
         "query", "--use_legacy_sql=false", "--format=json",
         f"SELECT column_name FROM `{P}.patchwork.INFORMATION_SCHEMA.COLUMNS` "
@@ -327,7 +383,7 @@ def main():
         if row["cve"] in aliases:
             row["all_cves"] = aliases[row["cve"]]
 
-    assignments = assign_splits(rows)
+    assignments = assign_splits(rows, pins=pins)
     verify_no_leakage(assignments, rows)
 
     out_dir = os.path.join(R, "out")
@@ -346,6 +402,10 @@ def main():
     bq("query", "--use_legacy_sql=false", "--nouse_cache",
        build_join_sql(P, existing_cols))
 
+    pins_path = os.path.join(out_dir, "split_pins.csv")
+    write_pins(pins_path, pins, assignments)
+    moved = sum(1 for a in assignments if pins.get(a["cve"], a["split"]) != a["split"])
+    print(f"  {moved:,} previously released rows changed side; next-release pins: {pins_path}")
     for col in ("split", "split_project", "split_temporal"):
         counts = collections.Counter(item[col] for item in assignments)
         print(f"  {col:<15} train={counts['train']:,}  eval={counts['eval']:,}")

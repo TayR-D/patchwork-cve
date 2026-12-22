@@ -165,7 +165,10 @@ current pipeline. They are not present in the published v1.0 files unless noted 
 | `has_detection_heuristic` | bool | a detection heuristic is present |
 | `analysis_pro` | JSON string | full Pro analysis (see fields below) |
 | `analysis_flash` | JSON string | full Flash cross-check analysis |
-| `split` | string | `train` or `eval` |
+| `split` | string | `train` or `eval`; released rows keep their side unless that would leak (see [`splits/README.md`](splits/README.md)) |
+| `split_project` | string | `train` or `eval` with no shared repository or package (builds after v1.0) |
+| `split_temporal` | string | `eval` when the lineage group's latest year is 2026 or later (builds after v1.0) |
+| `lineage_group_size` | int | how many CVEs share a patch, commit or alias, directly or transitively (builds after v1.0) |
 | `dup_group_size` | int | how many CVEs share this patch hash |
 | `analysis_is_model_generated` | bool | always true — the analysis layer is machine-produced |
 

@@ -1,5 +1,7 @@
+from collections import Counter
 from pathlib import Path
 import sys
+import tempfile
 import unittest
 
 
@@ -111,6 +113,74 @@ class LineageSplitTests(unittest.TestCase):
             "my-project-123", ["cve", "patch_sha256", "dup_group_size", "split"]
         )
         self.assertIn("b.* EXCEPT (dup_group_size, split)", rerun)
+
+    def test_pinned_rows_keep_their_released_side(self):
+        rows = [self._row(f"CVE-2024-{i:04d}", patch_sha=f"p{i}", fix_sha=f"s{i}")
+                for i in range(1, 41)]
+        pins = {row["cve"]: ("eval" if i % 2 else "train") for i, row in enumerate(rows)}
+        for eval_pct in (0, 100):
+            got = make_split.assign_splits(rows, eval_pct=eval_pct, pins=pins)
+            self.assertEqual({a["cve"]: a["split"] for a in got}, pins)
+
+    def test_new_row_inherits_side_of_pinned_component(self):
+        rows = [
+            self._row("CVE-2024-0001", patch_sha="h1", fix_sha="aaa"),
+            self._row("CVE-2023-0001", patch_sha="h2", fix_sha="aaa"),
+        ]
+        for side, eval_pct in (("train", 100), ("eval", 0)):
+            got = make_split.assign_splits(
+                rows, eval_pct=eval_pct, pins={"CVE-2024-0001": side})
+            self.assertEqual({a["split"] for a in got}, {side})
+
+    def test_component_with_conflicting_pins_goes_to_train(self):
+        rows = [
+            self._row("CVE-2024-0001", patch_sha="h1", fix_sha="aaa"),
+            self._row("CVE-2024-0002", patch_sha="h2", fix_sha="aaa"),
+        ]
+        got = make_split.assign_splits(
+            rows, eval_pct=100, pins={"CVE-2024-0001": "train", "CVE-2024-0002": "eval"})
+        self.assertEqual({a["split"] for a in got}, {"train"})
+        make_split.verify_no_leakage(got, rows)
+
+    def test_pin_is_found_through_alias_when_primary_cve_changes(self):
+        rows = [self._row("CVE-2023-0001", patch_sha="h1",
+                          all_cves=["CVE-2023-0001", "CVE-2024-0002"])]
+        got = make_split.assign_splits(rows, eval_pct=100, pins={"CVE-2024-0002": "train"})
+        self.assertEqual(got[0]["split"], "train")
+
+    def test_unpinned_components_still_use_the_hash(self):
+        rows = [self._row("CVE-2025-0001", patch_sha="h1")]
+        for side, eval_pct in (("train", 0), ("eval", 100)):
+            got = make_split.assign_splits(
+                rows, eval_pct=eval_pct, pins={"CVE-2024-9999": "train"})
+            self.assertEqual(got[0]["split"], side)
+
+    def test_v1_pins_file_matches_released_counts(self):
+        pins = make_split.load_pins(ROOT / "splits" / "v1.0.csv")
+        self.assertEqual(Counter(pins.values()), {"train": 15107, "eval": 1490})
+
+    def test_load_pins_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pins.csv"
+            with self.assertRaises(FileNotFoundError):
+                make_split.load_pins(path)
+            for body in ("cve,split\n", "cve,side\nCVE-2024-0001,eval\n",
+                         "cve,split\nCVE-2024-0001,test\n",
+                         "cve,split\nnot-a-cve,eval\n",
+                         "cve,split\nCVE-2024-0001,eval\nCVE-2024-0001,train\n"):
+                path.write_text(body, encoding="utf-8")
+                with self.subTest(body=body), self.assertRaises(ValueError):
+                    make_split.load_pins(path)
+
+    def test_next_pins_carry_forward_absent_rows(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "pins.csv"
+            old = {"CVE-2024-0001": "eval", "CVE-2024-0002": "eval"}
+            assignments = [{"cve": "CVE-2024-0002", "split": "train"},
+                           {"cve": "CVE-2024-0003", "split": "eval"}]
+            make_split.write_pins(path, old, assignments)
+            self.assertEqual(make_split.load_pins(path), {
+                "CVE-2024-0001": "eval", "CVE-2024-0002": "train", "CVE-2024-0003": "eval"})
 
 
 if __name__ == "__main__":
