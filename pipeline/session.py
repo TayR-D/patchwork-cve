@@ -25,6 +25,9 @@ MAX_INFLIGHT = int(os.environ.get("PW_MAX_INFLIGHT", "3"))
 INFLIGHT_BY_STAGE = {"pass_a": int(os.environ.get("PW_INFLIGHT_A", "4")),
                      "pass_b": int(os.environ.get("PW_INFLIGHT_B", "6")),
                      "pass_c": int(os.environ.get("PW_INFLIGHT_C", "4"))}
+# Retry shards allowed after the original attempt, so a row or job that always
+# fails cannot be resubmitted forever.
+MAX_RETRIES = int(os.environ.get("PW_MAX_RETRIES", "2"))
 BUCKET = batch.BUCKET
 
 def load():
@@ -52,6 +55,20 @@ def _record_ledger(stage, model, shard_id, cost, rows, attempt_id=None):
         cost["tokens_in"], cost["tokens_out"], **kwargs,
     )
 
+def _retry_limit_reached(st, parent, cves):
+    """Record ``cves`` on ``parent`` and return True once its retries are used up."""
+    by_id = {sh["id"]: sh for sh in st.get("shards", [])}
+    used, ancestor = 0, parent
+    while ancestor and ancestor.get("retry_of"):
+        used += 1
+        ancestor = by_id.get(ancestor["retry_of"])
+    if used < MAX_RETRIES:
+        return False
+    parent["retry_exhausted_cves"] = list(cves)
+    print(f"    {parent['id']}: retry limit ({MAX_RETRIES}) reached; "
+          f"{len(cves)} rows will not be retried")
+    return True
+
 def _enqueue_retry_shard(st, parent, missing_cves):
     """Materialize missing CVEs from a failed/partial shard as a pending retry shard."""
     if not missing_cves:
@@ -62,6 +79,8 @@ def _enqueue_retry_shard(st, parent, missing_cves):
         if (sh.get("retry_of") == parent["id"]
                 and sh.get("retry_of_attempt") == parent_attempt):
             return None
+    if _retry_limit_reached(st, parent, missing_cves):
+        return None
     base = parent["id"].split("_r")[0]
     suffix = 1
     while f"{base}_r{suffix}" in existing_ids:
@@ -130,6 +149,11 @@ def cmd_status():
     print(f"corpus {st['corpus']:,} in {len(st['shards'])} shards")
     for k in ("pending","built","submitted","harvested","empty","failed"):
         if k in byst: print(f"  {k:<10} {len(byst[k]):>3}  {' '.join(byst[k][:14])}")
+    exhausted = [s for s in st["shards"] if s.get("retry_exhausted_cves")]
+    if exhausted:
+        n_rows = sum(len(s["retry_exhausted_cves"]) for s in exhausted)
+        print(f"  retry limit reached for {n_rows} rows: "
+              f"{' '.join(s['id'] for s in exhausted)}")
     print(f"\nledger: {json.dumps(ledger.totals())}")
 
 def cmd_harvest():

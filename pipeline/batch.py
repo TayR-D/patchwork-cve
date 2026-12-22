@@ -285,7 +285,14 @@ def harvest(shard, model, attempt_id, mode="batch", allow_partial=False):
         raise RuntimeError("batch index identity does not match the requested harvest")
     index_rows = index.get("rows", [])
     index_by_cve = {row.get("cve"): row for row in index_rows if row.get("cve")}
-    listing = gs("ls", f"{BUCKET}/batch_out/{shard}/{attempt_id}/**")
+    try:
+        listing = gs("ls", f"{BUCKET}/batch_out/{shard}/{attempt_id}/**")
+    except RuntimeError as error:
+        # A job that failed before writing anything has no output prefix. Only that
+        # case means zero salvageable rows; any other listing error still propagates.
+        if not allow_partial or "matched no objects" not in str(error):
+            raise
+        listing = ""
     files = [l.strip() for l in listing.splitlines()
              if l.strip().endswith(".jsonl") and "prediction" in l]
     if not files and index_by_cve and not allow_partial:

@@ -163,6 +163,8 @@ def _enqueue_retry(st, parent, missing_cves):
         if (sh.get("retry_of") == parent["id"]
                 and sh.get("retry_of_attempt") == parent_attempt):
             return None
+    if session._retry_limit_reached(st, parent, missing_cves):
+        return None
     base = parent["id"].split("_r")[0]
     suffix = 1
     while f"{base}_r{suffix}" in existing_ids:

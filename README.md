@@ -282,7 +282,8 @@ GCS bucket, and BigQuery `patchwork` dataset. Configure the project-specific def
 Pass tables produced before patch-hash binding was added are intentionally incompatible; start with
 empty `pass_a`, `pass_b`, and `pass_c` tables and regenerate shard state rather than reusing unbound
 v1.0 cloud rows. New jobs use unique attempt paths and verify provenance embedded in each echoed
-request, so retry output cannot be confused with another shard attempt.
+request, so retry output cannot be confused with another shard attempt. Failed rows are retried up to
+`PW_MAX_RETRIES` times (default 2); rows still failing are kept in the shard's `retry_exhausted_cves`.
 
 This repository is not yet a bit-for-bit recipe for the v1.0 release. The OSV input is a live feed,
 and the exact source snapshot, cloud run state, and raw model outputs were not published. The exact
