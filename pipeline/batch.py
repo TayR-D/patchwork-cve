@@ -14,18 +14,19 @@ R = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(R, "pipeline"))
 from analyze import build_request_body
 import fetch_patches
+import ledger
 
 PROJECT = os.environ.get("PW_PROJECT", "patchwork-cve-a1adb1")
 REGION  = os.environ.get("PW_REGION", "us-central1")
 BUCKET  = os.environ.get("PW_BUCKET", "gs://patchwork-cve-a1adb1-forge")
 BASE    = f"https://{REGION}-aiplatform.googleapis.com/v1/projects/{PROJECT}/locations/{REGION}"
 
-# Verified SKU rates, USD per 1M tokens (batch = 50% of on-demand)
-RATES = {"gemini-2.5-pro":   {"batch": (0.625, 5.00), "ondemand": (1.25, 10.00)},
-         "gemini-2.5-flash": {"batch": (0.15,  1.25), "ondemand": (0.30,  2.50)}}
-THB_PER_USD = 34.5
+# Shared SKU rates & FX from ledger so batch and ledger cannot drift.
+RATES = ledger.RATES
+THB_PER_USD = ledger.THB_PER_USD
 ATTEMPT_RE = re.compile(r"[0-9a-f]{32}\Z")
 SHARD_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}\Z")
+PROJECT_ID_RE = re.compile(r"[a-z][a-z0-9-]{4,28}[a-z0-9]\Z")
 REQUEST_PROVENANCE_RE = re.compile(
     r"\APATCHWORK_ATTEMPT: (?P<attempt>[0-9a-f]{32})\n"
     r"PATCHWORK_PATCH_SHA256: (?P<patch>[0-9a-f]{64})\n"
@@ -56,6 +57,12 @@ def validate_shard(shard):
     if SHARD_RE.fullmatch(str(shard)) is None:
         raise ValueError(f"invalid shard id: {shard}")
     return str(shard)
+
+
+def validate_project(project):
+    if not isinstance(project, str) or PROJECT_ID_RE.fullmatch(project) is None:
+        raise ValueError(f"invalid GCP project id: {project!r}")
+    return project
 
 
 def stable_sha256(value):
@@ -211,10 +218,16 @@ def build(rows, shard, model, thinking, max_patch=32000, max_output=8192):
             kept.append({"cve": row["cve"], "patch_sha256": patch_sha256,
                          "candidate_fingerprint": candidate_sha256,
                          "input_sha256": input_sha256, **meta})
-    input_uri = f"{BUCKET}/batch_in/{shard}/{attempt_id}.jsonl"
-    gs("cp", local, input_uri)
+    input_uri = f"{BUCKET}/batch_in/{shard}/{attempt_id}.jsonl" if kept else None
+    if kept:
+        gs("cp", local, input_uri)
+    else:
+        try:
+            os.unlink(local)
+        except FileNotFoundError:
+            pass
     idx = os.path.join(R, "out", "batch_in", f"{shard}.{attempt_id}.index.json")
-    with open(idx, "w") as index_file:
+    with open(idx, "w", encoding="utf-8") as index_file:
         json.dump({"shard": shard, "attempt_id": attempt_id, "model": model,
                    "thinking": thinking, "input_uri": input_uri,
                    "rows": kept, "missing": missing}, index_file)
@@ -244,8 +257,13 @@ def get_job(name, tok=None):
 # ---------------------------------------------------------------- harvest
 CVE_RE = re.compile(r"^CVE:\s*(CVE-[\d-]+)", re.M)
 
-def harvest(shard, model, attempt_id, mode="batch"):
-    """Read batch output from GCS, return per-row records + cost accounting."""
+def harvest(shard, model, attempt_id, mode="batch", allow_partial=False):
+    """Read batch output from GCS, return per-row records + cost accounting.
+
+    Unless ``allow_partial=True`` (used when salvaging failed/expired jobs),
+    every indexed CVE must appear exactly once across returned records and
+    per-row errors; empty or truncated prediction output raises RuntimeError.
+    """
     try:
         shard = validate_shard(shard)
     except ValueError as error:
@@ -270,7 +288,13 @@ def harvest(shard, model, attempt_id, mode="batch"):
     listing = gs("ls", f"{BUCKET}/batch_out/{shard}/{attempt_id}/**")
     files = [l.strip() for l in listing.splitlines()
              if l.strip().endswith(".jsonl") and "prediction" in l]
+    if not files and index_by_cve and not allow_partial:
+        raise RuntimeError(
+            f"batch output for {shard} ({attempt_id}) contains no prediction files; "
+            f"expected {len(index_by_cve)} indexed CVEs"
+        )
     recs, errs = [], []
+    seen_cves = set()
     tin = tout = 0
     for f in files:
         for line_number, line in enumerate(gs("cat", f).splitlines(), 1):
@@ -287,6 +311,8 @@ def harvest(shard, model, attempt_id, mode="batch"):
             indexed = index_by_cve.get(cve)
             if not indexed:
                 raise RuntimeError(f"batch output contains unindexed CVE: {cve}")
+            if cve in seen_cves:
+                raise RuntimeError(f"duplicate batch output for {cve}")
             if (indexed.get("patch_sha256") != provenance["patch_sha256"]
                     or indexed.get("candidate_fingerprint")
                     != provenance["candidate_fingerprint"]
@@ -304,6 +330,7 @@ def harvest(shard, model, attempt_id, mode="batch"):
                           "pass_flash_record_sha256"):
                 if indexed.get(field) != provenance[field]:
                     raise RuntimeError(f"batch output {field} mismatch for {cve}")
+            seen_cves.add(cve)
             patch_sha256 = provenance["patch_sha256"]
             if d.get("status") or "response" not in d:
                 errs.append({"cve": cve, "attempt_id": attempt_id,
@@ -335,6 +362,12 @@ def harvest(shard, model, attempt_id, mode="batch"):
                     record[field] = provenance[field]
             record["record_sha256"] = analysis_record_sha256(record)
             recs.append(record)
+    missing_cves = sorted(set(index_by_cve) - seen_cves)
+    if missing_cves and not allow_partial:
+        raise RuntimeError(
+            f"incomplete batch harvest for {shard} ({attempt_id}): "
+            f"missing {len(missing_cves)}/{len(index_by_cve)} indexed CVEs"
+        )
     ri, ro = RATES[model][mode]
     usd = (tin*ri + tout*ro)/1e6
     return recs, errs, {"tokens_in": tin, "tokens_out": tout,

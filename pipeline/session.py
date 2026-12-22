@@ -26,11 +26,59 @@ INFLIGHT_BY_STAGE = {"pass_a": int(os.environ.get("PW_INFLIGHT_A", "4")),
                      "pass_c": int(os.environ.get("PW_INFLIGHT_C", "4"))}
 BUCKET = batch.BUCKET
 
-def load(): return json.load(open(STATE))
+def load():
+    with open(STATE, encoding="utf-8") as fh:
+        return json.load(fh)
+
 def save(st):
-    json.dump(st, open(STATE, "w"), indent=1)
-    subprocess.run(["gcloud","storage","cp",STATE,f"{BUCKET}/state/shards.json"],
-                   capture_output=True, timeout=300)
+    os.makedirs(os.path.dirname(os.path.abspath(STATE)), exist_ok=True)
+    tmp = STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(st, fh, indent=1)
+    os.replace(tmp, STATE)
+    cp = subprocess.run(["gcloud","storage","cp",STATE,f"{BUCKET}/state/shards.json"],
+                        capture_output=True, text=True, timeout=300)
+    if cp.returncode != 0:
+        raise RuntimeError(f"gcloud storage cp state failed: {cp.stderr[:400]}")
+
+def _record_ledger(stage, model, shard_id, cost, rows, attempt_id=None):
+    import inspect
+    kwargs = {"rows": rows}
+    if "attempt_id" in inspect.signature(ledger.append).parameters:
+        kwargs["attempt_id"] = attempt_id
+    return ledger.append(
+        stage, model, shard_id, "batch",
+        cost["tokens_in"], cost["tokens_out"], **kwargs,
+    )
+
+def _enqueue_retry_shard(st, parent, missing_cves):
+    """Materialize missing CVEs from a failed/partial shard as a pending retry shard."""
+    if not missing_cves:
+        return None
+    existing_ids = {sh["id"] for sh in st.get("shards", [])}
+    parent_attempt = parent.get("attempt_id")
+    for sh in st.get("shards", []):
+        if (sh.get("retry_of") == parent["id"]
+                and sh.get("retry_of_attempt") == parent_attempt):
+            return None
+    base = parent["id"].split("_r")[0]
+    suffix = 1
+    while f"{base}_r{suffix}" in existing_ids:
+        suffix += 1
+    retry_shard = {
+        "id": f"{base}_r{suffix}",
+        "stage": parent["stage"],
+        "rows": len(missing_cves),
+        "status": "pending",
+        "job": None,
+        "model": parent["model"],
+        "thinking": parent["thinking"],
+        "retry_cves": list(missing_cves),
+        "retry_of": parent["id"],
+        "retry_of_attempt": parent_attempt,
+    }
+    st["shards"].append(retry_shard)
+    return retry_shard
 
 def rows_for(shard_id):
     st = load()
@@ -38,19 +86,28 @@ def rows_for(shard_id):
     if sh and sh.get("retry_cves") is not None:
         want = set(sh["retry_cves"])
     else:
-        assign = json.load(open(ASSIGN))
+        with open(ASSIGN, encoding="utf-8") as fh:
+            assign = json.load(fh)
         src = shard_id
         if shard_id.startswith("b"):      # pass_b mirrors the pass_a shard of the same number
             src = "a" + shard_id[1:]
         want = {c for c, s in assign.items() if s == src and not c.startswith("_b:")}
-    return [json.loads(l) for l in open(os.path.join(R,"out","candidates.jsonl"))
-            if json.loads(l)["cve"] in want]
+    out = []
+    with open(os.path.join(R, "out", "candidates.jsonl"), encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if row["cve"] in want:
+                out.append(row)
+    return out
 
 def bq_load(table, recs):
-    """Load harvested rows into BigQuery (newline JSON, autodetect schema)."""
+    """Load harvested rows into BigQuery (newline JSON, explicit schema)."""
     if not recs: return
     tmp = os.path.join(R, "out", f"_bq_{table}.jsonl")
-    with open(tmp, "w") as fh:
+    os.makedirs(os.path.dirname(tmp), exist_ok=True)
+    with open(tmp, "w", encoding="utf-8") as fh:
         for r in recs:
             # NOTE: a failed analysis serialises to the STRING "null", not SQL NULL.
             # Kept deliberately: 24 shards load into these tables and a mid-run schema
@@ -70,32 +127,46 @@ def cmd_status():
     byst = {}
     for s in st["shards"]: byst.setdefault(s["status"], []).append(s["id"])
     print(f"corpus {st['corpus']:,} in {len(st['shards'])} shards")
-    for k in ("pending","built","submitted","harvested","failed"):
+    for k in ("pending","built","submitted","harvested","empty","failed"):
         if k in byst: print(f"  {k:<10} {len(byst[k]):>3}  {' '.join(byst[k][:14])}")
     print(f"\nledger: {json.dumps(ledger.totals())}")
 
 def cmd_harvest():
     st = load(); changed = False
-    for s in st["shards"]:
+    for s in list(st["shards"]):
         if s["status"] != "submitted" or not s.get("job"): continue
         try: j = batch.get_job(s["job"])
         except Exception as e:
             print(f"  {s['id']}: poll failed {str(e)[:150]}"); continue
         state = j.get("state")
         if state == "JOB_STATE_SUCCEEDED":
-            recs, errs, cost = batch.harvest(
-                s["id"], s["model"], s.get("attempt_id")
-            )
+            attempt_id = s.get("attempt_id")
+            if not attempt_id:
+                print(f"  {s['id']}: harvest skipped (missing attempt_id)")
+                continue
+            try:
+                recs, errs, cost = batch.harvest(
+                    s["id"], s["model"], attempt_id
+                )
+            except Exception as e:
+                print(f"  {s['id']}: harvest failed {type(e).__name__}: {str(e)[:200]}")
+                continue
             ok = sum(1 for r in recs if r.get("analysis"))
             print(f"  {s['id']}: SUCCEEDED {len(recs)} recs ({ok} parsed), {len(errs)} errs, THB {cost['thb']}")
             bq_load(s["stage"], recs)
-            ledger.append(s["stage"], s["model"], s["id"], "batch",
-                          cost["tokens_in"], cost["tokens_out"], rows=len(recs))
+            _record_ledger(s["stage"], s["model"], s["id"], cost, len(recs), attempt_id)
             s["status"] = "harvested"; s["harvested"] = len(recs); s["parsed"] = ok
             s["thb"] = cost["thb"]; s["errors"] = len(errs)
+            err_cves = sorted({e["cve"] for e in errs if e.get("cve")})
+            if err_cves:
+                s["error_cves"] = err_cves
+                retry_sh = _enqueue_retry_shard(st, s, err_cves)
+                if retry_sh:
+                    print(f"    {len(err_cves)} row errors -> queued retry shard {retry_sh['id']}")
             # re-measure per-row cost for the governor
             if len(recs):
                 st.setdefault("measured", {})[s["stage"]] = round(cost["thb"]/len(recs), 4)
+            save(st)
             changed = True
         elif state in ("JOB_STATE_FAILED","JOB_STATE_CANCELLED","JOB_STATE_EXPIRED"):
             err = json.dumps(j.get("error",{}))[:200]
@@ -104,28 +175,35 @@ def cmd_harvest():
             # 24h wall (or was cancelled) usually still has real output in GCS.
             # Salvage it -- the alternative is silently discarding paid-for work.
             try:
+                attempt_id = s.get("attempt_id")
                 recs, errs, cost = batch.harvest(
-                    s["id"], s["model"], s.get("attempt_id")
+                    s["id"], s["model"], attempt_id, allow_partial=True
                 )
                 ok = sum(1 for r in recs if r.get("analysis"))
                 if recs:
                     bq_load(s["stage"], recs)
-                    ledger.append(s["stage"], s["model"], s["id"], "batch",
-                                  cost["tokens_in"], cost["tokens_out"], rows=len(recs))
+                    _record_ledger(s["stage"], s["model"], s["id"], cost, len(recs), attempt_id)
                     print(f"    salvaged {len(recs)} rows ({ok} parsed), THB {cost['thb']}")
                 done_cves = {r["cve"] for r in recs if r.get("cve")}
-                all_cves = set(rows_for(s["id"]) and [r["cve"] for r in rows_for(s["id"])])
+                shard_rows = rows_for(s["id"])
+                all_cves = {r["cve"] for r in shard_rows}
                 missing = sorted(all_cves - done_cves)
                 s["salvaged"] = len(recs); s["salvaged_thb"] = cost["thb"] if recs else 0
                 s["missing_cves"] = missing
-                print(f"    missing {len(missing)} rows -> queued for retry")
+                retry_sh = _enqueue_retry_shard(st, s, missing)
+                if retry_sh:
+                    print(f"    missing {len(missing)} rows -> queued retry shard {retry_sh['id']}")
+                else:
+                    print(f"    missing {len(missing)} rows")
             except Exception as e:
                 print(f"    salvage failed: {type(e).__name__} {str(e)[:150]}")
                 s["salvaged"] = 0; s["missing_cves"] = None
-            s["status"] = "failed"; s["job_state"] = state; changed = True
+            s["status"] = "failed"; s["job_state"] = state
+            save(st)
+            changed = True
         else:
             print(f"  {s['id']}: {state}")
-    if changed: save(st); ledger.sync()
+    if changed: ledger.sync()
     return st
 
 def cmd_submit(n=None):
