@@ -23,9 +23,11 @@ import hashlib
 import json
 import os
 import re
+import tempfile
 import time
 import urllib.error
 import urllib.request
+import uuid
 from collections import Counter
 
 UA = "patchwork-reconstruct/1.1"
@@ -34,10 +36,24 @@ PATCH_REPRESENTATION = "github_commit_patch"
 DEFAULT_MAX_BYTES = 512_000
 PATCH_JOINERS = {"LF": b"\n"}
 CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}\Z")
+GITHUB_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
+GITHUB_SHA_RE = re.compile(r"[0-9A-Fa-f]{3,40}\Z")
+
+
+def _valid_github_commit(owner, repo, sha):
+    return (
+        isinstance(owner, str) and GITHUB_SEGMENT_RE.fullmatch(owner) is not None
+        and owner not in (".", "..")
+        and isinstance(repo, str) and GITHUB_SEGMENT_RE.fullmatch(repo) is not None
+        and repo not in (".", "..")
+        and isinstance(sha, str) and GITHUB_SHA_RE.fullmatch(sha) is not None
+    )
 
 
 def patch_url(owner, repo, sha):
     """Return the canonical patch URL used in both authentication modes."""
+    if not _valid_github_commit(owner, repo, sha):
+        raise ValueError(f"invalid GitHub commit coordinates: {owner!r}/{repo!r}@{sha!r}")
     return f"https://github.com/{owner}/{repo}/commit/{sha}.patch"
 
 
@@ -77,6 +93,16 @@ def _as_bool(value):
     return bool(value)
 
 
+def _strict_nonneg_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str) and value.isdigit():
+        return int(value)
+    return None
+
+
 def _ordered_descriptors(row):
     if "patch_commits" not in row or row.get("patch_commits") is None:
         return None, "legacy"
@@ -92,11 +118,10 @@ def _ordered_descriptors(row):
         return None, "invalid_provenance"
 
     # Arrays are ordered, but the explicit position survives storage systems that
-    # may not preserve repeated-field order. Reject ambiguous positions.
+    # may not preserve repeated-field order. Reject ambiguous or boolean positions.
     positions = [descriptor.get("position") for descriptor in descriptors]
-    if all(isinstance(position, int) or (isinstance(position, str) and position.isdigit())
-           for position in positions):
-        numeric_positions = [int(position) for position in positions]
+    numeric_positions = [_strict_nonneg_int(position) for position in positions]
+    if all(position is not None for position in numeric_positions):
         if len(set(numeric_positions)) != len(numeric_positions):
             return None, "invalid_provenance"
         descriptors = [descriptor for _, descriptor in sorted(
@@ -112,7 +137,7 @@ def reconstruct(row, token=None, fetcher=fetch):
     descriptors, descriptor_status = _ordered_descriptors(row)
     if descriptor_status == "legacy":
         required = (row.get("repo_owner"), row.get("repo_name"), row.get("fix_sha"))
-        if not all(required):
+        if not all(required) or not _valid_github_commit(*required):
             return None, "invalid_provenance"
         body = fetcher(*required, token=token, max_bytes=None)
         return (body, "ok") if body is not None else (None, "failed")
@@ -127,11 +152,8 @@ def reconstruct(row, token=None, fetcher=fetch):
     if joiner is None:
         return None, "unsupported_patch_format"
 
-    try:
-        default_cap = int(row.get("patch_max_bytes_per_commit", DEFAULT_MAX_BYTES))
-    except (TypeError, ValueError):
-        return None, "invalid_provenance"
-    if default_cap < 0:
+    default_cap = _strict_nonneg_int(row.get("patch_max_bytes_per_commit", DEFAULT_MAX_BYTES))
+    if default_cap is None:
         return None, "invalid_provenance"
 
     parts = []
@@ -147,13 +169,10 @@ def reconstruct(row, token=None, fetcher=fetch):
             descriptor.get("repo"),
             descriptor.get("sha"),
         )
-        if not all(required):
+        if not all(required) or not _valid_github_commit(*required):
             return None, "invalid_provenance"
-        try:
-            cap = int(descriptor.get("max_bytes", default_cap))
-        except (TypeError, ValueError):
-            return None, "invalid_provenance"
-        if cap < 0:
+        cap = _strict_nonneg_int(descriptor.get("max_bytes", default_cap))
+        if cap is None:
             return None, "invalid_provenance"
         body = fetcher(*required, token=token, max_bytes=cap)
         if body is None:
@@ -162,11 +181,11 @@ def reconstruct(row, token=None, fetcher=fetch):
 
         expected_bytes = descriptor.get("bytes_kept")
         if expected_bytes is not None:
-            try:
-                if len(part) != int(expected_bytes):
-                    return None, "commit_hash_mismatch"
-            except (TypeError, ValueError):
+            expected_int = _strict_nonneg_int(expected_bytes)
+            if expected_int is None:
                 return None, "invalid_provenance"
+            if len(part) != expected_int:
+                return None, "commit_hash_mismatch"
         expected_part_hash = descriptor.get("collected_sha256")
         if expected_part_hash and hashlib.sha256(part).hexdigest() != expected_part_hash:
             return None, "commit_hash_mismatch"
@@ -186,9 +205,10 @@ def _sha256_file(path):
 
 
 def _write_atomic(path, body):
-    tmp = path + ".tmp"
+    parent = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(prefix=os.path.basename(path) + ".", suffix=".tmp", dir=parent)
     try:
-        with open(tmp, "wb") as destination:
+        with os.fdopen(fd, "wb") as destination:
             destination.write(body)
         os.replace(tmp, path)
     except Exception:
@@ -203,10 +223,22 @@ def _quarantine_unverified(path):
     """Move an existing bad cache entry aside without deleting user-visible data."""
     target = path + ".unverified"
     suffix = 1
-    while os.path.exists(target):
-        target = f"{path}.unverified.{suffix}"
-        suffix += 1
-    os.replace(path, target)
+    while True:
+        try:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            break
+        except FileExistsError:
+            target = f"{path}.unverified.{suffix}"
+            suffix += 1
+    try:
+        os.replace(path, target)
+    except FileNotFoundError:
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+        return None
     return target
 
 
@@ -253,8 +285,8 @@ def main():
     args = parser.parse_args()
     os.makedirs(args.out, exist_ok=True)
     opener = gzip.open if args.dataset.endswith(".gz") else open
-    with opener(args.dataset, "rt") as source:
-        rows = [json.loads(line) for line in source]
+    with opener(args.dataset, "rt", encoding="utf-8") as source:
+        rows = [json.loads(line) for line in source if line.strip()]
     print(f"{len(rows):,} rows")
 
     stats = Counter()

@@ -32,7 +32,7 @@ def agreement_counters(path):
     """Summarise only genuine two-model comparisons for the datasheet."""
     if not os.path.exists(path):
         return collections.Counter(), collections.Counter()
-    with open(path) as agreement_file:
+    with open(path, encoding="utf-8") as agreement_file:
         rows = [json.loads(line) for line in agreement_file if line.strip()]
     relations = collections.Counter(
         row["relation"] for row in rows
@@ -163,7 +163,10 @@ def main():
     A(f"{spend['calls']} ledger entries totalling THB {spend['thb']:,.2f} of compute.")
     A("No figure in this datasheet was typed by hand.\n")
 
-    open(f"{R}/out/DATASHEET.md","w").write("\n".join(L))
+    out_path = os.path.join(R, "out", "DATASHEET.md")
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    with open(out_path, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(L))
     print(f"wrote out/DATASHEET.md ({len(L)} lines)")
 
 if __name__ == "__main__":

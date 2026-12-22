@@ -10,7 +10,7 @@ Output layout:
   out/patches/{CVE}.patch          concatenated raw .patch bytes
   out/fetch_status.jsonl           status + exact reconstruction provenance
 """
-import hashlib, json, os, re, time, random
+import hashlib, json, os, re, tempfile, time, random
 import urllib.request, urllib.error
 import concurrent.futures as cf
 from threading import Lock
@@ -26,11 +26,17 @@ PATCH_REPRESENTATION = "github_commit_patch"
 PATCH_JOINER = b"\n"
 UA = "patchwork-research/0.1 (defensive security dataset; contact via GitHub TayR-D)"
 CVE_RE = re.compile(r"CVE-[0-9]{4}-[0-9]{4,}\Z")
+GITHUB_SEGMENT_RE = re.compile(r"[A-Za-z0-9_.-]{1,100}\Z")
+GITHUB_SHA_RE = re.compile(r"[0-9A-Fa-f]{3,40}\Z")
 
 os.makedirs(PATCH_DIR, exist_ok=True)
 
 def patch_url(owner, repo, sha):
     """Return the canonical representation used by collection and reconstruction."""
+    if not (isinstance(owner, str) and GITHUB_SEGMENT_RE.fullmatch(owner) and owner not in (".", "..")
+            and isinstance(repo, str) and GITHUB_SEGMENT_RE.fullmatch(repo) and repo not in (".", "..")
+            and isinstance(sha, str) and GITHUB_SHA_RE.fullmatch(sha)):
+        raise ValueError(f"invalid GitHub commit coordinates: {owner!r}/{repo!r}@{sha!r}")
     return f"https://github.com/{owner}/{repo}/commit/{sha}.patch"
 
 def fetch_one(url, timeout=45, tries=3, token=None):
@@ -190,10 +196,22 @@ def quarantine_incomplete_patch(path):
         return None
     target = path + ".unverified"
     suffix = 1
-    while os.path.exists(target):
-        target = f"{path}.unverified.{suffix}"
-        suffix += 1
-    os.replace(path, target)
+    while True:
+        try:
+            fd = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            break
+        except FileExistsError:
+            target = f"{path}.unverified.{suffix}"
+            suffix += 1
+    try:
+        os.replace(path, target)
+    except FileNotFoundError:
+        try:
+            os.unlink(target)
+        except FileNotFoundError:
+            pass
+        return None
     return target
 
 def process(row):
@@ -208,17 +226,29 @@ def process(row):
     t0 = time.time()
     token = os.environ.get("GITHUB_TOKEN")
     for position, c in enumerate(commits):
-        url = patch_url(c["owner"], c["repo"], c["sha"])
         descriptor = {
             "position": position,
-            "owner": c["owner"],
-            "repo": c["repo"],
-            "sha": c["sha"],
+            "owner": c.get("owner"),
+            "repo": c.get("repo"),
+            "sha": c.get("sha"),
             "ref_type": c.get("ref_type"),
-            "source_url": url,
+            "source_url": None,
             "representation": PATCH_REPRESENTATION,
             "max_bytes": MAX_RAW,
         }
+        try:
+            url = patch_url(c.get("owner"), c.get("repo"), c.get("sha"))
+        except ValueError:
+            err = "invalid_commit_url"
+            errs.append(err)
+            descriptor.update({
+                "included": False,
+                "fetch_status": "error",
+                "fetch_error": err,
+            })
+            descriptors.append(descriptor)
+            continue
+        descriptor["source_url"] = url
         body, err = fetch_one(url, token=token)
         if body == b"" and err is None:
             err = "empty_response"
@@ -268,10 +298,20 @@ def process(row):
         # a partial multi-commit result at that path.
         quarantined = quarantine_incomplete_patch(dest)
     else:
-        tmp = dest + ".tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(raw)
-        os.replace(tmp, dest)
+        fd, tmp = tempfile.mkstemp(
+            prefix=os.path.basename(dest) + ".", suffix=".tmp",
+            dir=os.path.dirname(os.path.abspath(dest)),
+        )
+        try:
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(raw)
+            os.replace(tmp, dest)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except FileNotFoundError:
+                pass
+            raise
     return {
         "cve": cve,
         # Partial-response metadata is kept for diagnostics, but no canonical
@@ -295,7 +335,8 @@ def process(row):
     }
 
 def main():
-    rows = [json.loads(l) for l in open(os.path.join(R, "out", "candidates.jsonl"))]
+    with open(os.path.join(R, "out", "candidates.jsonl"), encoding="utf-8") as fh:
+        rows = [json.loads(l) for l in fh if l.strip()]
     done_cves = set()
     corrupt = repair_trailing_status_fragment()
     if corrupt:
