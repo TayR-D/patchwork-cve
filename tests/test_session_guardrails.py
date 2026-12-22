@@ -1,5 +1,7 @@
 from pathlib import Path
+import json
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -9,6 +11,7 @@ sys.path.insert(0, str(ROOT / "pipeline"))
 
 import session
 import governor
+import ledger
 
 
 def shard(shard_id, stage, status="pending"):
@@ -121,7 +124,7 @@ class SubmitGuardrailTests(unittest.TestCase):
         state = self.state()
         patches = self.submit_patches(state)
         with patches[0], patches[1], patches[2], patches[3], \
-                patches[4] as build, patches[5] as submit, patches[6]:
+                patches[4] as build, patches[5] as submit, patches[6] as save:
             build.side_effect = lambda rows, shard_id, model, thinking: (
                 "input.jsonl",
                 0 if shard_id == "a01" else 1,
@@ -133,6 +136,8 @@ class SubmitGuardrailTests(unittest.TestCase):
         self.assertEqual(build.call_count, 2)
         submit.assert_called_once()
         self.assertEqual(submit.call_args.args[0], "a02")
+        self.assertEqual(state["shards"][0]["status"], "empty")
+        self.assertEqual(save.call_count, 2)
 
     def test_halt_and_cut_both_block_submission(self):
         for action in ("HALT", "CUT", "UNKNOWN"):
@@ -223,6 +228,11 @@ class GovernorReservationTests(unittest.TestCase):
         }
         with mock.patch.object(governor.ledger, "totals", return_value={"thb": 100.0}), \
                 mock.patch.object(
+                    governor.ledger,
+                    "recorded_rows",
+                    return_value={"by_attempt": {}, "by_shard": {}},
+                ), \
+                mock.patch.object(
                     session.batch,
                     "get_job",
                     return_value={"completionStats": {"successfulCount": 80}},
@@ -233,6 +243,73 @@ class GovernorReservationTests(unittest.TestCase):
         self.assertEqual(projected["remaining"]["pass_a"], 100)
         self.assertEqual(projected["future_thb"], 200.0)
         self.assertEqual(projected["projected_total_thb"], 300.0)
+
+    def test_submitted_shard_already_in_ledger_is_not_double_counted(self):
+        state = {
+            "measured": {"pass_a": 1.0, "pass_b": 1.0, "pass_c": 1.0},
+            "shards": [
+                {
+                    "id": "a01", "stage": "pass_a", "status": "submitted",
+                    "job": "jobs/a01", "attempt_id": "a" * 32, "built": 80,
+                },
+                {
+                    "id": "a02", "stage": "pass_a", "status": "submitted",
+                    "job": "jobs/a02", "attempt_id": "b" * 32, "built": 20,
+                },
+            ],
+        }
+        recorded = {
+            "by_attempt": {("pass_a", "a01", "a" * 32): 80},
+            "by_shard": {},
+        }
+        with mock.patch.object(governor.ledger, "totals", return_value={"thb": 80.0}), \
+                mock.patch.object(governor.ledger, "recorded_rows", return_value=recorded):
+            projected = governor.project(state, 100, conflict_rate=0)
+
+        # a01 was already billed in ledger before crash; only a02's 20 rows remain
+        self.assertEqual(projected["remaining"]["pass_a"], 20)
+        self.assertEqual(projected["future_thb"], 120.0)
+        self.assertEqual(projected["projected_total_thb"], 200.0)
+
+    def test_load_state_merges_standalone_pass_c_shards(self):
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory) / "state"
+            state_dir.mkdir()
+            (state_dir / "shards.json").write_text(
+                json.dumps({"shards": [{"id": "a01", "stage": "pass_a", "status": "harvested"}], "measured": {}}),
+                encoding="utf-8",
+            )
+            (state_dir / "pass_c.json").write_text(
+                json.dumps({"shards": [{"id": "c01", "stage": "pass_c", "status": "harvested", "rows": 50}]}),
+                encoding="utf-8",
+            )
+            with mock.patch.object(governor, "R", directory):
+                loaded = governor.load_state()
+        self.assertEqual([s["id"] for s in loaded["shards"]], ["a01", "c01"])
+
+    def test_ledger_append_is_idempotent_by_attempt_id_and_sync_checks_exit_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger_path = Path(directory) / "out" / "ledger.jsonl"
+            with mock.patch.object(ledger, "R", directory), \
+                    mock.patch.object(ledger, "LEDGER", str(ledger_path)):
+                first = ledger.append(
+                    "pass_a", "gemini-2.5-pro", "a01", "batch",
+                    1000, 500, rows=10, attempt_id="a" * 32,
+                )
+                second = ledger.append(
+                    "pass_a", "gemini-2.5-pro", "a01", "batch",
+                    1000, 500, rows=10, attempt_id="a" * 32,
+                )
+                self.assertEqual(first, second)
+                self.assertEqual(len(ledger.entries()), 1)
+                self.assertEqual(
+                    ledger.recorded_rows()["by_attempt"][("pass_a", "a01", "a" * 32)],
+                    10,
+                )
+                failed = mock.Mock(returncode=1, stderr="permission denied")
+                with mock.patch.object(ledger.subprocess, "run", return_value=failed):
+                    with self.assertRaisesRegex(RuntimeError, "permission denied"):
+                        ledger.sync()
 
     def test_decision_thresholds_are_inclusive_and_fail_safe(self):
         cases = (

@@ -2,9 +2,9 @@
 """Patchwork session driver -- the daily runbook, in one command.
 
   python3 pipeline/session.py status     what is in flight / done / pending
-  python3 pipeline/session.py submit N   build+submit up to N shards (governor-gated)
+  python3 pipeline/session.py submit N   build+submit up to N shards (governor-gated; no-op on block)
   python3 pipeline/session.py harvest    collect finished jobs -> BQ + ledger
-  python3 pipeline/session.py run        harvest, then submit up to MAX_INFLIGHT new shards
+  python3 pipeline/session.py run        harvest completed jobs, then governor-gated submit up to MAX_INFLIGHT
 
 State lives in state/shards.json, mirrored to GCS after every transition, so a
 session that dies mid-run resumes rather than restarts.
@@ -162,7 +162,11 @@ def cmd_submit(n=1):
                 rows, s["id"], s["model"], s["thinking"]
             )
             if kept == 0:
-                print(f"  {s['id']}: no rows with patches, skipping")
+                s["status"] = "empty"
+                s["built"] = 0
+                s["missing"] = missing
+                print(f"  {s['id']}: no rows with patches, marking empty")
+                save(st)
                 continue
             job = batch.submit(s["id"], s["model"], attempt_id)
             s["status"] = "submitted"
@@ -211,6 +215,8 @@ def main(argv=None):
         if not allowed:
             return 3
     elif cmd == "run":
+        # Harvest finished jobs first so actual spend lands in the ledger before
+        # the governor decides whether to authorize new paid submissions.
         cmd_harvest(); allowed = cmd_submit(MAX_INFLIGHT); cmd_status()
         if not allowed:
             return 3
