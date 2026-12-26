@@ -125,6 +125,7 @@ def rows_for(shard_id):
 def bq_load(table, recs):
     """Load harvested rows into BigQuery (newline JSON, explicit schema)."""
     if not recs: return
+    batch.validate_project(batch.PROJECT)
     tmp = os.path.join(R, "out", f"_bq_{table}.jsonl")
     os.makedirs(os.path.dirname(tmp), exist_ok=True)
     with open(tmp, "w", encoding="utf-8") as fh:
@@ -142,12 +143,53 @@ def bq_load(table, recs):
         raise RuntimeError(f"bq load {table} failed: {cp.stderr[:500]}")
     print(f"  bq: loaded {len(recs)} rows -> patchwork.{table}")
 
+def reconcile_submitting(st):
+    """Resolve shards left in ``submitting`` by a crash around ``batch.submit``.
+
+    If Vertex accepted the job for the reserved attempt id, attach it and mark
+    ``submitted`` so we neither orphan nor duplicate paid work. If no job exists
+    for that displayName, revert the shard to ``pending``. If lookup fails, leave
+    the shard ``submitting`` (failing closed so it still counts toward in-flight).
+    """
+    changed = False
+    for s in st.get("shards", []):
+        if s.get("status") != "submitting":
+            continue
+        attempt_id = s.get("attempt_id")
+        if not attempt_id:
+            s["status"] = "pending"
+            s.pop("built", None); s.pop("missing", None)
+            save(st)
+            changed = True
+            continue
+        try:
+            name = batch.display_name(s["id"], attempt_id)
+            job = batch.find_job(name)
+        except Exception as e:
+            print(f"  {s['id']}: reconcile submitting failed {type(e).__name__}: {str(e)[:150]}")
+            continue
+        if job and job.get("name"):
+            s["status"] = "submitted"
+            s["job"] = job["name"]
+            s["submitted_at"] = (
+                job.get("createTime")
+                or datetime.datetime.now(datetime.timezone.utc).isoformat()
+            )
+            print(f"  {s['id']}: recovered submitted job={job['name'].split('/')[-1]}")
+        else:
+            s["status"] = "pending"
+            s.pop("attempt_id", None); s.pop("built", None); s.pop("missing", None)
+            print(f"  {s['id']}: no Vertex job found for reserved attempt; reverted to pending")
+        save(st)
+        changed = True
+    return changed
+
 def cmd_status():
     st = load()
     byst = {}
     for s in st["shards"]: byst.setdefault(s["status"], []).append(s["id"])
     print(f"corpus {st['corpus']:,} in {len(st['shards'])} shards")
-    for k in ("pending","built","submitted","harvested","empty","failed"):
+    for k in ("pending","built","submitting","submitted","harvested","empty","failed"):
         if k in byst: print(f"  {k:<10} {len(byst[k]):>3}  {' '.join(byst[k][:14])}")
     exhausted = [s for s in st["shards"] if s.get("retry_exhausted_cves")]
     if exhausted:
@@ -158,6 +200,8 @@ def cmd_status():
 
 def cmd_harvest():
     st = load(); changed = False
+    if any(s.get("status") == "submitting" for s in st.get("shards", [])):
+        reconcile_submitting(st)
     for s in list(st["shards"]):
         if s["status"] != "submitted" or not s.get("job"): continue
         try: j = batch.get_job(s["job"])
@@ -242,6 +286,8 @@ def cmd_submit(n=1):
         return True
 
     st = load()
+    if any(s.get("status") == "submitting" for s in st.get("shards", [])):
+        reconcile_submitting(st)
     gov = governor.project(st, st["corpus"])
     action, notes = governor.decide(gov)
     # Fail closed: CUT describes changes an operator must apply before spending.
@@ -254,7 +300,8 @@ def cmd_submit(n=1):
     print(f"governor: {action} (projected THB {gov['projected_total_thb']})")
     submitted = 0
     for stage, cap in INFLIGHT_BY_STAGE.items():
-        infl = sum(1 for s in st["shards"] if s["status"] == "submitted" and s["stage"] == stage)
+        infl = sum(1 for s in st["shards"]
+                   if s["status"] in ("submitting", "submitted") and s["stage"] == stage)
         free = max(0, cap - infl)
         pend = [s for s in st["shards"] if s["status"] == "pending" and s["stage"] == stage]
         if pend and free == 0:
@@ -273,12 +320,16 @@ def cmd_submit(n=1):
                 print(f"  {s['id']}: no rows with patches, marking empty")
                 save(st)
                 continue
+            # Reserve the attempt durably BEFORE submitting to Vertex so a crash
+            # before post-submit persistence can be reconciled instead of double-submitted.
+            s["status"] = "submitting"
+            s["attempt_id"] = attempt_id
+            s["built"] = kept
+            s["missing"] = missing
+            save(st)
             job = batch.submit(s["id"], s["model"], attempt_id)
             s["status"] = "submitted"
             s["job"] = job["name"]
-            s["built"] = kept
-            s["missing"] = missing
-            s["attempt_id"] = attempt_id
             s["submitted_at"] = datetime.datetime.now(datetime.timezone.utc).isoformat()
             job_id = job["name"].split("/")[-1]
             print(

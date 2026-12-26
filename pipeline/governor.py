@@ -59,11 +59,16 @@ def project(state, corpus_rows, conflict_rate=None):
     done["pass_a"] += pilot; done["pass_b"] += pilot
     for sh in state.get("shards", []):
         stage = sh.get("stage")
+        exhausted = len(sh.get("retry_exhausted_cves") or [])
         if sh.get("status") == "harvested":
-            done[stage] = done.get(stage, 0) + sh.get("harvested", sh.get("rows", 0))
+            done[stage] = done.get(stage, 0) + sh.get("harvested", sh.get("rows", 0)) + exhausted
         elif sh.get("status") == "failed":
-            # a shard that hit the 24h wall is not zero progress -- it was salvaged
-            done[stage] = done.get(stage, 0) + sh.get("salvaged", 0)
+            # a shard that hit the 24h wall is not zero progress -- it was salvaged;
+            # rows that exhausted retries will not incur further future spend
+            done[stage] = done.get(stage, 0) + sh.get("salvaged", 0) + exhausted
+        elif sh.get("status") == "submitting":
+            # Reserved attempt awaiting submission confirmation: keep in future cost.
+            continue
         elif sh.get("status") == "submitted" and sh.get("job"):
             # Unharvested jobs are absent from the spend ledger. Keep their rows in
             # the future-cost estimate until harvest records the actual cost; live

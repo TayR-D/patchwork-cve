@@ -148,6 +148,7 @@ def load_pass(stage, expected_patch_sha256=None, expected_candidate_fingerprint=
     """Pull one deterministic, current-patch record per CVE from BigQuery."""
     if stage not in {"pass_a", "pass_b", "pass_c"}:
         raise ValueError(f"unsupported pass table: {stage}")
+    batch.validate_project(batch.PROJECT)
     q = (f"SELECT cve, model, shard, attempt_id, patch_sha256, "
          f"candidate_fingerprint, input_sha256, "
          f"record_sha256, analysis, finish, parse_error "
@@ -204,9 +205,11 @@ def load_pass(stage, expected_patch_sha256=None, expected_candidate_fingerprint=
 
 
 def main():
-    with open(f"{R}/out/candidates.jsonl") as candidate_file:
+    with open(f"{R}/out/candidates.jsonl", encoding="utf-8") as candidate_file:
         rows = {}
         for line in candidate_file:
+            if not line.strip():
+                continue
             row = json.loads(line)
             rows[row["cve"]] = row
     statuses = fetch_patches.load_latest_status(f"{R}/out/fetch_status.jsonl")
@@ -260,9 +263,9 @@ def main():
     for k, v in adv_c.most_common():
         print(f"   {k:<15} {v:>6}  {v/adv_n*100:>5.1f}%" if adv_n else f"   {k:<15} {v:>6}")
 
-    with open(f"{R}/out/agreement.jsonl","w") as fh:
+    with open(f"{R}/out/agreement.jsonl", "w", encoding="utf-8") as fh:
         for r in scored: fh.write(json.dumps(r)+"\n")
-    with open(f"{R}/out/adjudicate_cves.json", "w") as adjudicate_file:
+    with open(f"{R}/out/adjudicate_cves.json", "w", encoding="utf-8") as adjudicate_file:
         json.dump(adjudicate, adjudicate_file)
     print(f"\n-> out/agreement.jsonl ({len(scored):,} rows)")
     print(f"-> out/adjudicate_cves.json ({len(adjudicate):,} Pass C candidates)")
