@@ -119,7 +119,7 @@ def load_analyses():
     fla = sa.load_pass(
         "pass_b", expected_patch_sha256, expected_candidate, expected_flash
     )
-    with open(CACHE, "w") as cache_file:
+    with open(CACHE, "w", encoding="utf-8") as cache_file:
         json.dump({"selection_sha256": selection_sha256,
                    "pro": pro, "flash": fla}, cache_file)
     print(f"  cached {len(pro)} pro / {len(fla)} flash analyses -> {CACHE}")
@@ -210,7 +210,7 @@ def build_shard(sh, rows, pro, fla):
     statuses = batch.fetch_patches.load_latest_status(
         os.path.join(R, "out", "fetch_status.jsonl")
     )
-    with open(local, "w") as fh:
+    with open(local, "w", encoding="utf-8") as fh:
         for cve in sh["cves"]:
             row = rows.get(cve)
             pro_record, flash_record = pro.get(cve), fla.get(cve)
@@ -261,16 +261,48 @@ def build_shard(sh, rows, pro, fla):
     slot_path = os.path.join(
         R, "out", "batch_in", f"{shard_id}.{attempt_id}.slots.json"
     )
-    with open(slot_path, "w") as slot_file:
+    with open(slot_path, "w", encoding="utf-8") as slot_file:
         json.dump({"rows": kept, "slots": slots}, slot_file)
     index_path = os.path.join(
         R, "out", "batch_in", f"{shard_id}.{attempt_id}.index.json"
     )
-    with open(index_path, "w") as index_file:
+    with open(index_path, "w", encoding="utf-8") as index_file:
         json.dump({"shard": shard_id, "attempt_id": attempt_id,
                    "model": sh.get("model"), "input_uri": input_uri,
                    "rows": index_rows}, index_file)
     return len(kept)
+
+
+def reconcile_submitting(st):
+    """Resolve Pass C shards left in ``submitting`` by a crash around submit."""
+    changed = False
+    for sh in st.get("shards", []):
+        if sh.get("status") != "submitting":
+            continue
+        attempt_id = sh.get("attempt_id")
+        if not attempt_id:
+            sh["status"] = "pending"
+            sh.pop("built", None)
+            save_state(st)
+            changed = True
+            continue
+        try:
+            name = batch.display_name(sh["id"], attempt_id)
+            job = batch.find_job(name)
+        except Exception as e:
+            print(f"  {sh['id']}: reconcile submitting failed {type(e).__name__}: {str(e)[:150]}")
+            continue
+        if job and job.get("name"):
+            sh["status"] = "submitted"
+            sh["job"] = job["name"]
+            print(f"  {sh['id']}: recovered submitted job={job['name'].split('/')[-1]}")
+        else:
+            sh["status"] = "pending"
+            sh.pop("attempt_id", None); sh.pop("built", None)
+            print(f"  {sh['id']}: no Vertex job found for reserved attempt; reverted to pending")
+        save_state(st)
+        changed = True
+    return changed
 
 def run(max_submit=None):
     if max_submit is not None and (
@@ -290,6 +322,8 @@ def run(max_submit=None):
             row = json.loads(line)
             rows[row["cve"]] = row
     pro, fla = load_analyses()
+    if any(sh.get("status") == "submitting" for sh in st.get("shards", [])):
+        reconcile_submitting(st)
     harvest_changed = False
     # harvest finished
     for sh in list(st["shards"]):
@@ -350,7 +384,7 @@ def run(max_submit=None):
 
     blocked = False
     pending = [s for s in st["shards"] if s["status"] == "pending"]
-    infl = sum(1 for s in st["shards"] if s["status"] == "submitted")
+    infl = sum(1 for s in st["shards"] if s["status"] in ("submitting", "submitted"))
     slots_free = max(0, INFLIGHT - infl)
     cap = slots_free if max_submit is None else min(slots_free, max_submit)
     if pending and cap > 0:
@@ -372,8 +406,11 @@ def run(max_submit=None):
                     sh["status"] = "empty"
                     save_state(st)
                     continue
+                sh["status"] = "submitting"
+                sh["built"] = n
+                save_state(st)
                 j = batch.submit(sh["id"], sh["model"], sh["attempt_id"])
-                sh["status"] = "submitted"; sh["job"] = j["name"]; sh["built"] = n
+                sh["status"] = "submitted"; sh["job"] = j["name"]
                 save_state(st)
                 print(f"  {sh['id']}: submitted {n} rows")
                 submitted += 1

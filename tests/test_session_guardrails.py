@@ -86,7 +86,8 @@ class SubmitGuardrailTests(unittest.TestCase):
         self.assertEqual(build.call_count, 2)
         self.assertEqual(submit.call_count, 2)
         self.assertEqual([c.args[0] for c in submit.call_args_list], ["a01", "a02"])
-        self.assertEqual(save.call_count, 2)
+        # Two saves per submitted shard: pre-submit reservation + post-submit record.
+        self.assertEqual(save.call_count, 4)
         self.assertEqual(state["shards"][2]["status"], "pending")
 
     def test_submit_limit_applies_after_full_stage(self):
@@ -137,7 +138,8 @@ class SubmitGuardrailTests(unittest.TestCase):
         submit.assert_called_once()
         self.assertEqual(submit.call_args.args[0], "a02")
         self.assertEqual(state["shards"][0]["status"], "empty")
-        self.assertEqual(save.call_count, 2)
+        # 1 save for empty a01 + 2 saves (submitting -> submitted) for a02.
+        self.assertEqual(save.call_count, 3)
 
     def test_halt_and_cut_both_block_submission(self):
         for action in ("HALT", "CUT", "UNKNOWN"):

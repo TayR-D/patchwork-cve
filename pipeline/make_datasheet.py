@@ -16,6 +16,7 @@ def q(sql, default=None):
 
     The datasheet is generated repeatedly as passes land, so a missing table is a
     normal intermediate state, not an error."""
+    batch.validate_project(P)
     cp = subprocess.run(["bq","--project_id="+P,"query","--use_legacy_sql=false",
                          "--format=json","--max_rows=10000",sql],
                         capture_output=True, text=True, timeout=900)

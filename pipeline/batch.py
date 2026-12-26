@@ -167,10 +167,15 @@ def analysis_record_sha256(record):
     return stable_sha256(fields)
 
 def token():
-    return subprocess.run(["gcloud","auth","print-access-token"],
-                          capture_output=True, text=True, timeout=60).stdout.strip()
+    cp = subprocess.run(["gcloud", "auth", "print-access-token"],
+                        capture_output=True, text=True, timeout=60)
+    tok = cp.stdout.strip()
+    if cp.returncode != 0 or not tok:
+        raise RuntimeError(f"gcloud auth print-access-token failed: {cp.stderr.strip()[:300]}")
+    return tok
 
 def api(method, url, body=None, tok=None):
+    validate_project(PROJECT)
     data = json.dumps(body).encode() if body is not None else None
     req = urllib.request.Request(url, data=data, method=method,
             headers={"Authorization": f"Bearer {tok or token()}",
@@ -198,7 +203,7 @@ def build(rows, shard, model, thinking, max_patch=32000, max_output=8192):
     kept, missing = [], []
     status_path = os.path.join(R, "out", "fetch_status.jsonl")
     statuses = fetch_patches.load_latest_status(status_path)
-    with open(local, "w") as fh:
+    with open(local, "w", encoding="utf-8") as fh:
         for row in rows:
             pf = verified_patch_path(row, statuses)
             if pf is None:
@@ -234,12 +239,35 @@ def build(rows, shard, model, thinking, max_patch=32000, max_output=8192):
     return local, len(kept), len(missing), attempt_id
 
 # ---------------------------------------------------------------- submit
-def submit(shard, model, attempt_id, tok=None):
+def display_name(shard, attempt_id):
     shard = validate_shard(shard)
     if ATTEMPT_RE.fullmatch(str(attempt_id)) is None:
         raise ValueError(f"invalid batch attempt id: {attempt_id}")
+    return f"pw-{shard}-{attempt_id[:12]}"
+
+
+def find_job(name, tok=None, max_pages=50):
+    """Look up an existing Vertex batch job by exact ``displayName``."""
+    page_token = None
+    for _ in range(max_pages):
+        url = f"{BASE}/batchPredictionJobs?pageSize=100"
+        if page_token:
+            import urllib.parse
+            url += "&pageToken=" + urllib.parse.quote(page_token, safe="")
+        resp = api("GET", url, None, tok)
+        for job in resp.get("batchPredictionJobs", []) or []:
+            if job.get("displayName") == name:
+                return job
+        page_token = resp.get("nextPageToken")
+        if not page_token:
+            return None
+    raise RuntimeError(f"exceeded {max_pages} pages searching for batch job {name}")
+
+
+def submit(shard, model, attempt_id, tok=None):
+    name = display_name(shard, attempt_id)
     body = {
-        "displayName": f"pw-{shard}-{attempt_id[:12]}",
+        "displayName": name,
         "model": f"publishers/google/models/{model}",
         "inputConfig": {"instancesFormat": "jsonl",
                         "gcsSource": {"uris": [

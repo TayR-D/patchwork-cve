@@ -15,7 +15,12 @@ SKIP_PATH = re.compile(
 DIFF_PATH_RE = re.compile(r'^diff --git (?:"a/([^"\n]+)"|a/(\S+))')
 
 def token():
-    return subprocess.run(["gcloud","auth","print-access-token"],capture_output=True,text=True,timeout=60).stdout.strip()
+    cp = subprocess.run(["gcloud", "auth", "print-access-token"],
+                        capture_output=True, text=True, timeout=60)
+    tok = cp.stdout.strip()
+    if cp.returncode != 0 or not tok:
+        raise RuntimeError(f"gcloud auth print-access-token failed: {cp.stderr.strip()[:300]}")
+    return tok
 
 def fetch_patch(owner, repo, sha, timeout=45):
     url = f"https://github.com/{owner}/{repo}/commit/{sha}.patch"
